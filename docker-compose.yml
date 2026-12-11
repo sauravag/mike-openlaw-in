@@ -237,7 +237,11 @@ services:
       # statement. The connector's bearer token is configured per user in
       # Settings -> Connectors and deliberately never appears here.
       - OPENLAW_MCP_URL=${OPENLAW_MCP_URL:-http://openlaw-mcp:8001/mcp}
-      - MCP_TRUSTED_INTERNAL_ORIGINS=${MCP_TRUSTED_INTERNAL_ORIGINS:-http://openlaw-mcp:8001}
+      # Empty by default on purpose: this names a host the backend will
+      # reach despite it resolving to a private address, and a default
+      # would hand that to every deployment of this file, including the
+      # ones not running OpenLaw. Set it in .env to opt in.
+      - MCP_TRUSTED_INTERNAL_ORIGINS=${MCP_TRUSTED_INTERNAL_ORIGINS:-}
       - FRONTEND_URL=${FRONTEND_URL:-http://localhost:3000}
       - MIKE_ORIGINS_MODULE=/app/dist/lib/origins.js
     volumes:

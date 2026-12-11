@@ -375,7 +375,7 @@ export function isTrustedInternalMcpUrl(rawUrl: string): boolean {
 export async function validateRemoteMcpUrl(
     rawUrl: string,
     label: string = DEFAULT_GUARD_LABEL,
-    options: { allowHttp?: boolean } = {},
+    options: { allowHttp?: boolean; allowTrustedInternal?: boolean } = {},
 ): Promise<string> {
     let url: URL;
     try {
@@ -384,11 +384,19 @@ export async function validateRemoteMcpUrl(
         throw new Error(`${label} must be a valid URL.`);
     }
 
-    // An operator-declared internal MCP service, and only when this is MCP
-    // traffic. `read_webpage` passes its own label and therefore keeps the
-    // full HTTPS + DNS + blocked-address checks below, so an allowlisted
-    // origin never becomes a general-purpose fetch target.
-    if (label === DEFAULT_GUARD_LABEL && isTrustedInternalMcpUrl(rawUrl)) {
+    // An operator-declared internal MCP service -- and only when the CALLER
+    // opted in, which is the part that matters. Being a trusted origin is
+    // necessary and not sufficient: `allowTrustedInternal` is passed only
+    // where the URL is the operator's own stored connector endpoint
+    // (`openlaw.lib.mcp.servers`). Everything reached from server-supplied
+    // data -- an OAuth `resource`, a discovered token endpoint, a redirect
+    // target -- never sets it, so an attacker-controlled server cannot name
+    // an internal origin and be believed.
+    if (
+        options.allowTrustedInternal === true &&
+        label === DEFAULT_GUARD_LABEL &&
+        isTrustedInternalMcpUrl(rawUrl)
+    ) {
         url.username = "";
         url.password = "";
         url.hash = "";
@@ -559,6 +567,12 @@ type GuardedFetchOptions = {
     label?: string;
     /** Also allow plain http: URLs (public web pages). */
     allowHttp?: boolean;
+    /**
+     * Permit MCP_TRUSTED_INTERNAL_ORIGINS for this request. Set ONLY where
+     * the URL is the operator's own stored connector endpoint; never for a
+     * URL that came from a remote server.
+     */
+    allowTrustedInternal?: boolean;
 };
 
 export async function guardedFetch(
@@ -594,13 +608,14 @@ export async function guardedFetch(
 /**
  * Pick the dispatcher for one request.
  *
- * The guarded one unless this is MCP traffic to an allowlisted internal
- * origin -- the same condition `validateRemoteMcpUrl` applies, kept together
- * so the URL check and the socket check can never disagree about what is
- * trusted.
+ * `trusted` is decided ONCE from the URL the caller configured, never from
+ * the URL in hand: a redirect from a public server to an internal origin
+ * must not inherit trust it was not granted. The same decision gates
+ * `validateRemoteMcpUrl`, so the URL check and the socket check cannot
+ * disagree about what is trusted.
  */
-function dispatcherFor(url: string, label: string): Agent {
-    return label === DEFAULT_GUARD_LABEL && isTrustedInternalMcpUrl(url)
+function dispatcherFor(url: string, trusted: boolean): Agent {
+    return trusted && isTrustedInternalMcpUrl(url)
         ? trustedInternalAgent
         : guardedAgent;
 }
@@ -611,7 +626,10 @@ async function guardedFetchUnlabelled(
     options: GuardedFetchOptions & { label: string },
 ): Promise<Response> {
     const { label } = options;
-    const urlOptions = { allowHttp: options.allowHttp };
+    const urlOptions = {
+        allowHttp: options.allowHttp,
+        allowTrustedInternal: options.allowTrustedInternal,
+    };
     const isRequest = typeof input === "object" && input instanceof Request;
     let url =
         typeof input === "string"
@@ -620,6 +638,13 @@ async function guardedFetchUnlabelled(
               ? input.toString()
               : input.url;
     await validateRemoteMcpUrl(url, label, urlOptions);
+    // Taken from the ORIGINAL url, before any redirect, and reused for every
+    // hop below. A public server that answers 302 with an internal address
+    // would otherwise pivot straight into it.
+    const startedTrusted =
+        options.allowTrustedInternal === true &&
+        label === DEFAULT_GUARD_LABEL &&
+        isTrustedInternalMcpUrl(url);
     // The request MUST go through the `undici` package's own `fetch`, not the
     // global one. Node's built-in fetch is a copy of undici frozen at the
     // version Node was built with (6.x on Node 22), while `guardedAgent` comes
@@ -644,7 +669,7 @@ async function guardedFetchUnlabelled(
     let response = (await undiciFetch(url, {
         ...requestInit,
         redirect: "manual",
-        dispatcher: dispatcherFor(url, label),
+        dispatcher: dispatcherFor(url, startedTrusted),
     } as Parameters<typeof undiciFetch>[1])) as unknown as Response;
 
     const method = (
@@ -675,7 +700,12 @@ async function guardedFetchUnlabelled(
         }
         await response.body?.cancel().catch(() => undefined);
 
-        const validated = await validateRemoteMcpUrl(target, label, urlOptions);
+        // The hop inherits the request's original trust, not its own: a
+        // redirect INTO a trusted origin from an untrusted one is refused.
+        const validated = await validateRemoteMcpUrl(target, label, {
+            ...urlOptions,
+            allowTrustedInternal: startedTrusted,
+        });
         // Header names configured for connector authentication are arbitrary,
         // so there is no complete denylist for secrets. On a cross-origin hop,
         // retain only content negotiation and the user agent, none of which
@@ -699,7 +729,7 @@ async function guardedFetchUnlabelled(
             method,
             headers: Object.fromEntries(headers.entries()),
             redirect: "manual",
-            dispatcher: dispatcherFor(validated, label),
+            dispatcher: dispatcherFor(validated, startedTrusted),
         } as Parameters<typeof undiciFetch>[1])) as unknown as Response;
     }
     return response;

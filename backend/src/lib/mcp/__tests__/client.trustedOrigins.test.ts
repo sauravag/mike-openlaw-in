@@ -89,15 +89,24 @@ describe("what counts as the trusted origin", () => {
 });
 
 describe("validateRemoteMcpUrl", () => {
-    it("allows the trusted origin for MCP traffic", async () => {
-        await expect(validateRemoteMcpUrl(`${TRUSTED}/mcp`)).resolves.toBe(
-            `${TRUSTED}/mcp`,
-        );
+    const optIn = { allowTrustedInternal: true };
+
+    it("allows the trusted origin when the caller opts in", async () => {
+        await expect(
+            validateRemoteMcpUrl(`${TRUSTED}/mcp`, undefined, optIn),
+        ).resolves.toBe(`${TRUSTED}/mcp`);
+    });
+
+    it("blocks the same trusted origin when the caller does not opt in", async () => {
+        // The opt-in is what separates the connector's own stored endpoint
+        // from a URL that arrived in server-supplied OAuth metadata or a
+        // redirect. Being a trusted origin is necessary, not sufficient.
+        await expect(validateRemoteMcpUrl(`${TRUSTED}/mcp`)).rejects.toThrow();
     });
 
     it("strips credentials and fragments from a trusted URL", async () => {
         await expect(
-            validateRemoteMcpUrl(`http://openlaw-mcp:8001/mcp#frag`),
+            validateRemoteMcpUrl(`http://openlaw-mcp:8001/mcp#frag`, undefined, optIn),
         ).resolves.toBe(`${TRUSTED}/mcp`);
     });
 
@@ -110,15 +119,33 @@ describe("validateRemoteMcpUrl", () => {
             { address: url.includes("169.254") ? "169.254.169.254" : "127.0.0.1", family: 4 },
         ]);
 
-        await expect(validateRemoteMcpUrl(url)).rejects.toThrow();
+        await expect(
+            validateRemoteMcpUrl(url, undefined, { allowTrustedInternal: true }),
+        ).rejects.toThrow();
     });
 
     it("still blocks the trusted host for a non-MCP label", async () => {
         // `read_webpage` passes its own label. If the allowlist applied here,
         // any user could make the product fetch internal services.
         await expect(
-            validateRemoteMcpUrl(`${TRUSTED}/mcp`, "Web page URL", { allowHttp: true }),
+            validateRemoteMcpUrl(`${TRUSTED}/mcp`, "Web page URL", {
+                allowHttp: true,
+                allowTrustedInternal: true,
+            }),
         ).rejects.toBeInstanceOf(BlockedDestinationError);
+    });
+
+    it("refuses a redirect target that pivots into the trusted origin", async () => {
+        // The hole this opt-in closes. A connector pointed at a public
+        // server that answers 302 with `http://openlaw-mcp:8001/...` would
+        // otherwise walk straight into the internal service, because the
+        // hop's own URL is a trusted origin. Hops inherit the request's
+        // original trust, which for a public server is none.
+        await expect(
+            validateRemoteMcpUrl(`${TRUSTED}/mcp`, undefined, {
+                allowTrustedInternal: false,
+            }),
+        ).rejects.toThrow();
     });
 
     it("still requires HTTPS for an untrusted MCP server", async () => {
