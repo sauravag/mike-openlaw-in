@@ -6,6 +6,16 @@
 # demo values — fine for localhost, NOT for anything exposed. The keys are JWTs
 # signed with the secret; don't change one without regenerating the others.
 
+# Created by the OpenLaw.in stack (`docker compose up` there declares it), so
+# it is external here. Only `backend` joins it, and only to reach the OpenLaw
+# MCP server by container name -- the database, storage and gateway stay on
+# the default network and remain unreachable from that stack.
+networks:
+  default:
+  openlaw-mcp-net:
+    external: true
+    name: openlaw-mcp-net
+
 services:
   # --- Supabase: Postgres (ships base roles, the `auth` schema, auth.uid, etc.)
   db:
@@ -222,6 +232,16 @@ services:
         required: false
     environment:
       - NODE_ENV=${NODE_ENV:-development}
+      # OpenLaw.in MCP (Indian primary law). Not secrets: the endpoint is a
+      # container name on a private network, and the allowlist is a policy
+      # statement. The connector's bearer token is configured per user in
+      # Settings -> Connectors and deliberately never appears here.
+      - OPENLAW_MCP_URL=${OPENLAW_MCP_URL:-http://openlaw-mcp:8001/mcp}
+      # Empty by default on purpose: this names a host the backend will
+      # reach despite it resolving to a private address, and a default
+      # would hand that to every deployment of this file, including the
+      # ones not running OpenLaw. Set it in .env to opt in.
+      - MCP_TRUSTED_INTERNAL_ORIGINS=${MCP_TRUSTED_INTERNAL_ORIGINS:-}
       - FRONTEND_URL=${FRONTEND_URL:-http://localhost:3000}
       - MIKE_ORIGINS_MODULE=/app/dist/lib/origins.js
     volumes:
@@ -304,6 +324,10 @@ services:
   backend:
     build: *backend-build
     image: *backend-image
+    # `default` must be listed explicitly: naming any network replaces the
+    # implicit one, and dropping it would cut the backend off from the
+    # database.
+    networks: [default, openlaw-mcp-net]
     ports:
       - "${BACKEND_PORT:-3001}:3001"
     # ponytail: both optional — local dev keeps secrets in backend/.env, hosted

@@ -10,6 +10,7 @@ import {
     authConfigPatch,
     decryptAuthConfig,
     guardedFetch,
+    requestTargetsConfiguredServer,
     headersForAuth,
     loadConnector,
     mcpOAuthCallbackUrl,
@@ -59,7 +60,11 @@ async function withMcpClient<T>(
     callback: (client: Client) => Promise<T>,
     db: Db = createServerSupabase(),
 ): Promise<T> {
-    await validateRemoteMcpUrl(connector.server_url);
+    // The connector's own stored endpoint, so an operator-declared
+    // internal origin is permitted here (see MCP_TRUSTED_INTERNAL_ORIGINS).
+    await validateRemoteMcpUrl(connector.server_url, undefined, {
+        allowTrustedInternal: true,
+    });
     const authConfig = decryptAuthConfig(connector);
     const authProvider =
         connector.auth_type === "oauth"
@@ -75,7 +80,29 @@ async function withMcpClient<T>(
         new URL(connector.server_url),
         {
             ...(authProvider ? { authProvider } : {}),
-            fetch: guardedFetch,
+            // The SDK gives this one `fetch` to the transport AND to the
+            // auth provider, so it also carries OAuth discovery,
+            // registration and token requests -- whose URLs come from the
+            // remote server. Trust is therefore granted per destination,
+            // only when the request is going to `connector.server_url`
+            // itself, never because the call arrived through this function.
+            fetch: (
+                input: Parameters<typeof guardedFetch>[0],
+                init?: Parameters<typeof guardedFetch>[1],
+            ) => {
+                const target =
+                    typeof input === "string"
+                        ? input
+                        : input instanceof URL
+                          ? input.toString()
+                          : input.url;
+                return guardedFetch(input, init, {
+                    allowTrustedInternal: requestTargetsConfiguredServer(
+                        target,
+                        connector.server_url,
+                    ),
+                });
+            },
             requestInit: {
                 headers: headersForAuth(authConfig),
                 redirect: "manual",
@@ -229,7 +256,9 @@ export async function createUserMcpConnector(
 ): Promise<McpConnectorSummary> {
     const name = input.name.trim().slice(0, 80);
     if (!name) throw new Error("Connector name is required.");
-    const serverUrl = await validateRemoteMcpUrl(input.serverUrl.trim());
+    const serverUrl = await validateRemoteMcpUrl(input.serverUrl.trim(), undefined, {
+        allowTrustedInternal: true,
+    });
     const headers = validateCustomHeaders(input.headers);
     const auth = authConfigPatch({
         ...(input.bearerToken?.trim()
@@ -279,7 +308,11 @@ export async function updateUserMcpConnector(
         update.name = name;
     }
     if (typeof input.serverUrl === "string") {
-        update.server_url = await validateRemoteMcpUrl(input.serverUrl.trim());
+        update.server_url = await validateRemoteMcpUrl(
+            input.serverUrl.trim(),
+            undefined,
+            { allowTrustedInternal: true },
+        );
     }
     if (typeof input.enabled === "boolean") {
         update.enabled = input.enabled;

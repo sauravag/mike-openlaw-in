@@ -339,10 +339,99 @@ export function toConnectorSummary(
 /** How guard errors name the URL when the caller does not say. */
 const DEFAULT_GUARD_LABEL = "MCP server URL";
 
+/**
+ * Origins an operator has declared to be internal MCP services.
+ *
+ * Both egress guards block private and container addresses, which is correct
+ * for an arbitrary user-supplied URL and wrong for an MCP server the operator
+ * deliberately runs on the same Docker network: `http://openlaw-mcp:8001`
+ * resolves to a bridge address and is refused like any SSRF target.
+ *
+ * This is an exact-origin allowlist, read from the environment, and it is
+ * consulted ONLY for MCP traffic (see the `DEFAULT_GUARD_LABEL` check in
+ * `validateRemoteMcpUrl`). `read_webpage` and every other outbound fetch keep
+ * the full guard, so an operator trusting their own research service cannot
+ * accidentally turn the product into an SSRF proxy. `isBlockedIp` is never
+ * weakened; it is bypassed for these origins and nothing else.
+ *
+ * Read fresh rather than cached so a deployment that changes the variable
+ * does not need a restart to tighten it.
+ */
+export function trustedInternalMcpOrigins(): Set<string> {
+    const raw = process.env.MCP_TRUSTED_INTERNAL_ORIGINS ?? "";
+    const origins = new Set<string>();
+    for (const entry of raw.split(",")) {
+        const trimmed = entry.trim();
+        if (!trimmed) continue;
+        try {
+            const parsed = new URL(trimmed);
+            if (parsed.protocol === "http:" || parsed.protocol === "https:") {
+                origins.add(parsed.origin);
+            }
+        } catch {
+            // An unparseable entry is ignored rather than fatal: a typo in
+            // one origin must not stop the others, and silently trusting
+            // nothing is the safe direction to fail.
+        }
+    }
+    return origins;
+}
+
+/**
+ * Whether a request is going to the connector's own configured endpoint.
+ *
+ * The MCP SDK hands one `fetch` to the transport AND to its auth provider,
+ * so the same function carries protocol calls, OAuth discovery, dynamic
+ * client registration and token requests -- and the URLs for all but the
+ * first come from the remote server. Trusting the function rather than the
+ * destination would hand a hostile server the internal-origin bypass, which
+ * is the hole this closes.
+ *
+ * Compared on origin and path, with trailing slashes stripped and any query
+ * or fragment ignored: the transport may append a query to its own endpoint,
+ * and that is still the endpoint. A different path on the same host is NOT
+ * the endpoint -- an internal MCP server needing OAuth discovery would fall
+ * back to the full guard, which is the correct direction to fail.
+ */
+export function requestTargetsConfiguredServer(
+    requestUrl: string,
+    configuredUrl: string,
+): boolean {
+    const canonical = (value: string): string | null => {
+        try {
+            const url = new URL(value);
+            if (url.username || url.password) return null;
+            return `${url.origin}${url.pathname.replace(/\/+$/, "")}`;
+        } catch {
+            return null;
+        }
+    };
+    const left = canonical(requestUrl);
+    return left !== null && left === canonical(configuredUrl);
+}
+
+/**
+ * Whether `rawUrl` is exactly one of the operator's internal MCP origins.
+ *
+ * Compared on `origin`, so scheme, host and port must all match: trusting
+ * `http://openlaw-mcp:8001` does not trust `http://openlaw-mcp:9999`, and a
+ * URL carrying credentials is never trusted at all.
+ */
+export function isTrustedInternalMcpUrl(rawUrl: string): boolean {
+    let url: URL;
+    try {
+        url = new URL(rawUrl);
+    } catch {
+        return false;
+    }
+    if (url.username || url.password) return false;
+    return trustedInternalMcpOrigins().has(url.origin);
+}
+
 export async function validateRemoteMcpUrl(
     rawUrl: string,
     label: string = DEFAULT_GUARD_LABEL,
-    options: { allowHttp?: boolean } = {},
+    options: { allowHttp?: boolean; allowTrustedInternal?: boolean } = {},
 ): Promise<string> {
     let url: URL;
     try {
@@ -350,6 +439,26 @@ export async function validateRemoteMcpUrl(
     } catch {
         throw new Error(`${label} must be a valid URL.`);
     }
+
+    // An operator-declared internal MCP service -- and only when the CALLER
+    // opted in, which is the part that matters. Being a trusted origin is
+    // necessary and not sufficient: `allowTrustedInternal` is passed only
+    // where the URL is the operator's own stored connector endpoint
+    // (`openlaw.lib.mcp.servers`). Everything reached from server-supplied
+    // data -- an OAuth `resource`, a discovered token endpoint, a redirect
+    // target -- never sets it, so an attacker-controlled server cannot name
+    // an internal origin and be believed.
+    if (
+        options.allowTrustedInternal === true &&
+        label === DEFAULT_GUARD_LABEL &&
+        isTrustedInternalMcpUrl(rawUrl)
+    ) {
+        url.username = "";
+        url.password = "";
+        url.hash = "";
+        return url.toString();
+    }
+
     const allowed =
         url.protocol === "https:" ||
         (options.allowHttp === true && url.protocol === "http:");
@@ -454,6 +563,13 @@ export function authConfigPatch(config: McpConnectorAuthConfig): Record<string, 
 // attacker to race (DNS-rebinding / TOCTOU). Reusing the dispatcher also lets
 // undici pool validated HTTPS connections instead of leaving a new Agent and
 // keep-alive socket behind for every MCP request.
+// A plain dispatcher for the allowlisted internal origins. `guardedAgent`
+// re-checks the resolved address at connect time, which is exactly what makes
+// it useless for a container address an operator deliberately configured.
+// Selecting between the two is `dispatcherFor`, below, so the choice is made
+// in one place rather than at each call.
+const trustedInternalAgent = new Agent();
+
 const guardedAgent = new Agent({
     connect: {
         lookup: (hostname, _options, callback) => {
@@ -507,6 +623,12 @@ type GuardedFetchOptions = {
     label?: string;
     /** Also allow plain http: URLs (public web pages). */
     allowHttp?: boolean;
+    /**
+     * Permit MCP_TRUSTED_INTERNAL_ORIGINS for this request. Set ONLY where
+     * the URL is the operator's own stored connector endpoint; never for a
+     * URL that came from a remote server.
+     */
+    allowTrustedInternal?: boolean;
 };
 
 export async function guardedFetch(
@@ -539,13 +661,31 @@ export async function guardedFetch(
     }
 }
 
+/**
+ * Pick the dispatcher for one request.
+ *
+ * `trusted` is decided ONCE from the URL the caller configured, never from
+ * the URL in hand: a redirect from a public server to an internal origin
+ * must not inherit trust it was not granted. The same decision gates
+ * `validateRemoteMcpUrl`, so the URL check and the socket check cannot
+ * disagree about what is trusted.
+ */
+function dispatcherFor(url: string, trusted: boolean): Agent {
+    return trusted && isTrustedInternalMcpUrl(url)
+        ? trustedInternalAgent
+        : guardedAgent;
+}
+
 async function guardedFetchUnlabelled(
     input: Parameters<typeof fetch>[0],
     init: Parameters<typeof fetch>[1] | undefined,
     options: GuardedFetchOptions & { label: string },
 ): Promise<Response> {
     const { label } = options;
-    const urlOptions = { allowHttp: options.allowHttp };
+    const urlOptions = {
+        allowHttp: options.allowHttp,
+        allowTrustedInternal: options.allowTrustedInternal,
+    };
     const isRequest = typeof input === "object" && input instanceof Request;
     let url =
         typeof input === "string"
@@ -554,6 +694,13 @@ async function guardedFetchUnlabelled(
               ? input.toString()
               : input.url;
     await validateRemoteMcpUrl(url, label, urlOptions);
+    // Taken from the ORIGINAL url, before any redirect, and reused for every
+    // hop below. A public server that answers 302 with an internal address
+    // would otherwise pivot straight into it.
+    const startedTrusted =
+        options.allowTrustedInternal === true &&
+        label === DEFAULT_GUARD_LABEL &&
+        isTrustedInternalMcpUrl(url);
     // The request MUST go through the `undici` package's own `fetch`, not the
     // global one. Node's built-in fetch is a copy of undici frozen at the
     // version Node was built with (6.x on Node 22), while `guardedAgent` comes
@@ -578,7 +725,7 @@ async function guardedFetchUnlabelled(
     let response = (await undiciFetch(url, {
         ...requestInit,
         redirect: "manual",
-        dispatcher: guardedAgent,
+        dispatcher: dispatcherFor(url, startedTrusted),
     } as Parameters<typeof undiciFetch>[1])) as unknown as Response;
 
     const method = (
@@ -609,7 +756,12 @@ async function guardedFetchUnlabelled(
         }
         await response.body?.cancel().catch(() => undefined);
 
-        const validated = await validateRemoteMcpUrl(target, label, urlOptions);
+        // The hop inherits the request's original trust, not its own: a
+        // redirect INTO a trusted origin from an untrusted one is refused.
+        const validated = await validateRemoteMcpUrl(target, label, {
+            ...urlOptions,
+            allowTrustedInternal: startedTrusted,
+        });
         // Header names configured for connector authentication are arbitrary,
         // so there is no complete denylist for secrets. On a cross-origin hop,
         // retain only content negotiation and the user agent, none of which
@@ -625,12 +777,15 @@ async function guardedFetchUnlabelled(
             headers = safeHeaders;
         }
         url = validated;
+        // Each hop is re-validated above and re-dispatched here, so a
+        // redirect away from a trusted origin lands back under the full
+        // guard rather than inheriting the trust of the first request.
         response = (await undiciFetch(validated, {
             ...requestInit,
             method,
             headers: Object.fromEntries(headers.entries()),
             redirect: "manual",
-            dispatcher: guardedAgent,
+            dispatcher: dispatcherFor(validated, startedTrusted),
         } as Parameters<typeof undiciFetch>[1])) as unknown as Response;
     }
     return response;
