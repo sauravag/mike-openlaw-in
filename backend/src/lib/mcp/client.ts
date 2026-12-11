@@ -355,6 +355,39 @@ export function trustedInternalMcpOrigins(): Set<string> {
 }
 
 /**
+ * Whether a request is going to the connector's own configured endpoint.
+ *
+ * The MCP SDK hands one `fetch` to the transport AND to its auth provider,
+ * so the same function carries protocol calls, OAuth discovery, dynamic
+ * client registration and token requests -- and the URLs for all but the
+ * first come from the remote server. Trusting the function rather than the
+ * destination would hand a hostile server the internal-origin bypass, which
+ * is the hole this closes.
+ *
+ * Compared on origin and path, with trailing slashes stripped and any query
+ * or fragment ignored: the transport may append a query to its own endpoint,
+ * and that is still the endpoint. A different path on the same host is NOT
+ * the endpoint -- an internal MCP server needing OAuth discovery would fall
+ * back to the full guard, which is the correct direction to fail.
+ */
+export function requestTargetsConfiguredServer(
+    requestUrl: string,
+    configuredUrl: string,
+): boolean {
+    const canonical = (value: string): string | null => {
+        try {
+            const url = new URL(value);
+            if (url.username || url.password) return null;
+            return `${url.origin}${url.pathname.replace(/\/+$/, "")}`;
+        } catch {
+            return null;
+        }
+    };
+    const left = canonical(requestUrl);
+    return left !== null && left === canonical(configuredUrl);
+}
+
+/**
  * Whether `rawUrl` is exactly one of the operator's internal MCP origins.
  *
  * Compared on `origin`, so scheme, host and port must all match: trusting

@@ -10,6 +10,7 @@ import {
     authConfigPatch,
     decryptAuthConfig,
     guardedFetch,
+    requestTargetsConfiguredServer,
     headersForAuth,
     loadConnector,
     mcpOAuthCallbackUrl,
@@ -79,12 +80,29 @@ async function withMcpClient<T>(
         new URL(connector.server_url),
         {
             ...(authProvider ? { authProvider } : {}),
-            // Bound with the opt-in because this transport only ever
-            // talks to `connector.server_url`, validated just above.
-            // `guardedFetch` itself stays un-trusting by default, so
-            // OAuth discovery and token fetches keep the full guard.
-            fetch: (input: Parameters<typeof guardedFetch>[0], init?: Parameters<typeof guardedFetch>[1]) =>
-                guardedFetch(input, init, { allowTrustedInternal: true }),
+            // The SDK gives this one `fetch` to the transport AND to the
+            // auth provider, so it also carries OAuth discovery,
+            // registration and token requests -- whose URLs come from the
+            // remote server. Trust is therefore granted per destination,
+            // only when the request is going to `connector.server_url`
+            // itself, never because the call arrived through this function.
+            fetch: (
+                input: Parameters<typeof guardedFetch>[0],
+                init?: Parameters<typeof guardedFetch>[1],
+            ) => {
+                const target =
+                    typeof input === "string"
+                        ? input
+                        : input instanceof URL
+                          ? input.toString()
+                          : input.url;
+                return guardedFetch(input, init, {
+                    allowTrustedInternal: requestTargetsConfiguredServer(
+                        target,
+                        connector.server_url,
+                    ),
+                });
+            },
             requestInit: {
                 headers: headersForAuth(authConfig),
                 redirect: "manual",
