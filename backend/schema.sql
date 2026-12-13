@@ -10187,7 +10187,8 @@ $$;
 create or replace function public.publish_document_text(p_version_id uuid,p_revision uuid,p_text text,p_sha256 text,p_textless_pages integer)
 returns boolean language plpgsql security invoker set search_path=public,pg_temp as $$
 begin
-  perform 1 from public.document_versions where id=p_version_id and text_revision=p_revision and deleted_at is null for update;
+  update public.document_versions set textless_page_count=coalesce(p_textless_pages,textless_page_count)
+    where id=p_version_id and text_revision=p_revision and deleted_at is null;
   if not found then return false; end if;
   update public.document_version_texts set status='ready',text_content=p_text,
     source_sha256=p_sha256,textless_page_count=p_textless_pages,error_code=null,updated_at=now()
@@ -12803,5 +12804,6 @@ insert into public.schema_migrations (filename) values
   ('20261124_01_word_chat_workspaces.sql'),
   ('20261201_40_member_removal_auth_probe.sql'),
   ('20261209_01_api_key_usage.sql'),
-  ('20261210_01_api_key_usage_batches.sql')
+  ('20261210_01_api_key_usage_batches.sql'),
+  ('20261213_01_publish_document_text_ocr_sync.sql')
 on conflict (filename) do nothing;

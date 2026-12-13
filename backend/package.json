@@ -38,6 +38,7 @@
     "@earendil-works/pi-codemode": "1.8.0",
     "@earendil-works/pi-durable": "1.8.0",
     "@earendil-works/pi-schema": "1.8.0",
+    "@llamaindex/liteparse": "^2.23.4",
     "@modelcontextprotocol/sdk": "^1.32.2",
     "@openrouter/ai-sdk-provider": "3.1.0",
     "@sentry/node": "11.12.0",

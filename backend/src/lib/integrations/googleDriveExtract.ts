@@ -36,6 +36,11 @@ export async function extractGoogleDriveBinary(
                     env: {
                         NODE_ENV: process.env.NODE_ENV,
                         PATH: process.env.PATH,
+                        HOME: process.env.HOME,
+                        XDG_CACHE_HOME: process.env.XDG_CACHE_HOME,
+                        PDF_OCR_ENABLED: process.env.PDF_OCR_ENABLED,
+                        PDF_OCR_DPI: process.env.PDF_OCR_DPI,
+                        PDF_OCR_MAX_PAGES: process.env.PDF_OCR_MAX_PAGES,
                     },
                 },
             );

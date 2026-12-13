@@ -11,6 +11,7 @@ export const STANDARD_FONT_DATA_URL = (() => {
 
 import { AppError } from "./appError";
 import { docxToPdf } from "./convert";
+import { ocrPdfPages } from "./pdfOcr";
 import { orderTextItemLines } from "./pdfTextOrder";
 
 type PdfTextItem = {
@@ -229,7 +230,7 @@ type PdfLoadingTask = {
   destroy?: () => Promise<void>;
 };
 
-type PdfPageText = {
+export type PdfPageText = {
   /** The page's section of extractPdfText output, "[Page N]" marker included. */
   text: string;
   /** No text layer and no form field values: nothing the model could read. */
@@ -248,7 +249,7 @@ type PdfReadResult =
  * one: readPdfPages returned null and nothing anywhere recorded why. The
  * strict index path throws instead, so its job runner reports it.
  */
-function reportUnreadablePdf(cause: unknown): void {
+export function reportUnreadablePdf(cause: unknown): void {
   // Logged, not reported: an unreadable PDF is the user's file (encrypted,
   // truncated), and the strict index path throws once per document with
   // the kind, which its job reports. Reporting here filed the same file on
@@ -265,7 +266,7 @@ function reportUnreadablePdf(cause: unknown): void {
  * parsing the joined text afterwards: a PDF line that happens to read
  * "[Page 2]" is content, not a page boundary.
  */
-async function readPdfPages(buf: ArrayBuffer): Promise<PdfReadResult> {
+export async function readPdfPages(buf: ArrayBuffer): Promise<PdfReadResult> {
   let opened = false;
   let loadingTask: PdfLoadingTask | undefined;
   // A pdf.js that cannot be loaded is a broken install, not an unreadable
@@ -338,6 +339,52 @@ async function readPdfPages(buf: ArrayBuffer): Promise<PdfReadResult> {
   }
 }
 
+export function mergeOcrPages(
+  pages: PdfPageText[],
+  ocrTextByPage: Map<number, string>,
+): PdfPageText[] {
+  if (ocrTextByPage.size === 0) return pages;
+  return pages.map((page, i) => {
+    if (!page.empty) return page;
+    const ocrText = ocrTextByPage.get(i + 1)?.trim();
+    if (!ocrText) return page;
+    return {
+      text: `[Page ${i + 1}]\n${ocrText}`,
+      empty: false,
+    };
+  });
+}
+
+async function applyOcrToEmptyPages(
+  buf: ArrayBuffer,
+  pages: PdfPageText[],
+): Promise<PdfPageText[]> {
+  const emptyPageNumbers = pages.flatMap((page, i) =>
+    page.empty ? [i + 1] : [],
+  );
+  if (emptyPageNumbers.length === 0) return pages;
+
+  const ocrTextByPage = await ocrPdfPages(buf, emptyPageNumbers, {
+    outputFormat: "text",
+    totalPages: pages.length,
+  });
+  return mergeOcrPages(pages, ocrTextByPage);
+}
+
+export function formatPdfIndexResult(
+  pages: PdfPageText[],
+): { text: string; textlessPageCount: number } {
+  const textlessPageCount = pages.filter((page) => page.empty).length;
+  return {
+    text: textlessPageCount === pages.length ? "" : pages.map((page) => page.text).join("\n\n"),
+    textlessPageCount,
+  };
+}
+
+export function formatPdfPlainText(pages: PdfPageText[]): string {
+  return pages.map((page) => page.text).join("\n\n");
+}
+
 /** Strict extraction for persisted search: unreadable is not a successful blank. */
 export async function extractPdfTextForIndex(buf: ArrayBuffer): Promise<{ text: string; textlessPageCount: number }> {
   const read = await readPdfPages(buf);
@@ -346,12 +393,8 @@ export async function extractPdfTextForIndex(buf: ArrayBuffer): Promise<{ text: 
       cause: read.cause,
     });
   }
-  const { pages } = read;
-  const textlessPageCount = pages.filter((page) => page.empty).length;
-  return {
-    text: textlessPageCount === pages.length ? "" : pages.map((page) => page.text).join("\n\n"),
-    textlessPageCount,
-  };
+  const pages = await applyOcrToEmptyPages(buf, read.pages);
+  return formatPdfIndexResult(pages);
 }
 
 export async function extractPdfText(buf: ArrayBuffer): Promise<string> {
@@ -360,7 +403,8 @@ export async function extractPdfText(buf: ArrayBuffer): Promise<string> {
     reportUnreadablePdf(read.cause);
     return "";
   }
-  return read.pages.map((page) => page.text).join("\n\n");
+  const pages = await applyOcrToEmptyPages(buf, read.pages);
+  return formatPdfPlainText(pages);
 }
 
 /**
@@ -405,6 +449,14 @@ export function textLayerNotice(
     : `[Pages ${formatPageRanges(emptyPages)} of this PDF have no text layer, so their content cannot be read. They are most likely scanned and need OCR.]`;
 }
 
+export function formatPdfModelText(pages: PdfPageText[]): string {
+  const text = pages.map((page) => page.text).join("\n\n");
+  const emptyPages = pages.flatMap((page, i) => (page.empty ? [i + 1] : []));
+  const notice = textLayerNotice(emptyPages, pages.length);
+  if (!notice) return text;
+  return emptyPages.length === pages.length ? notice : `${notice}\n\n${text}`;
+}
+
 /**
  * The text read_document returns for a PDF. Without a notice, a scanned PDF
  * reaches the model as empty page markers and nothing that says why, so the
@@ -418,12 +470,8 @@ export async function extractPdfTextForModel(buf: ArrayBuffer): Promise<string> 
     reportUnreadablePdf(read.cause);
     return "";
   }
-  const { pages } = read;
-  const text = pages.map((page) => page.text).join("\n\n");
-  const emptyPages = pages.flatMap((page, i) => (page.empty ? [i + 1] : []));
-  const notice = textLayerNotice(emptyPages, pages.length);
-  if (!notice) return text;
-  return emptyPages.length === pages.length ? notice : `${notice}\n\n${text}`;
+  const pages = await applyOcrToEmptyPages(buf, read.pages);
+  return formatPdfModelText(pages);
 }
 
 /**

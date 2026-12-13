@@ -9,6 +9,7 @@ import {
 } from "../documentTypes";
 import { extractPresentationText } from "../officeText";
 import { loadPdfjs } from "../pdfjs";
+import { ocrPdfPages } from "../pdfOcr";
 import { spreadsheetToLLMText } from "../spreadsheet";
 
 /**
@@ -45,12 +46,14 @@ export async function extractDocumentMarkdown(
     return extractDocxMarkdown(buf);
 }
 
-export async function extractPdfMarkdown(buf: ArrayBuffer): Promise<string> {
+export type PdfMarkdownPage = { pageNum: number; text: string };
+
+export async function readPdfMarkdownPages(buf: ArrayBuffer): Promise<PdfMarkdownPage[]> {
     try {
         const pdfjsLib = await loadPdfjs();
         const pdf = await pdfjsLib.getDocument({ data: new Uint8Array(buf) })
             .promise;
-        const pages: string[] = [];
+        const pages: PdfMarkdownPage[] = [];
         for (let i = 1; i <= pdf.numPages; i++) {
             const page = await pdf.getPage(i);
             const tc = await page.getTextContent();
@@ -59,12 +62,39 @@ export async function extractPdfMarkdown(buf: ArrayBuffer): Promise<string> {
                 .map((it) => it.str)
                 .join(" ")
                 .trim();
-            if (text) pages.push(`## Page ${i}\n\n${text}`);
+            pages.push({ pageNum: i, text });
         }
-        return pages.join("\n\n");
+        return pages;
     } catch {
-        return "";
+        return [];
     }
+}
+
+export function formatPdfMarkdownPages(pages: PdfMarkdownPage[]): string {
+    return pages
+        .filter((page) => page.text)
+        .map((page) => `## Page ${page.pageNum}\n\n${page.text}`)
+        .join("\n\n");
+}
+
+export async function extractPdfMarkdown(buf: ArrayBuffer): Promise<string> {
+    const pages = await readPdfMarkdownPages(buf);
+    if (pages.length === 0) return "";
+    const emptyPageNumbers = pages
+        .filter((page) => !page.text)
+        .map((page) => page.pageNum);
+    if (emptyPageNumbers.length > 0) {
+        const ocrByPage = await ocrPdfPages(buf, emptyPageNumbers, {
+            outputFormat: "markdown",
+            totalPages: pages.length,
+        });
+        for (const page of pages) {
+            if (!page.text) {
+                page.text = ocrByPage.get(page.pageNum)?.trim() ?? "";
+            }
+        }
+    }
+    return formatPdfMarkdownPages(pages);
 }
 
 /**

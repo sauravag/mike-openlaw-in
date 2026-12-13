@@ -36,6 +36,9 @@ FROM base AS app
 WORKDIR /app
 COPY --from=build /app /app
 COPY --from=build /packages/contracts /packages/contracts
+# Pre-download and verify llamaindex/OCRia-nano (+ ONNX Runtime) into the
+# image cache so scanned PDF OCR works offline at runtime.
+RUN node -e "import('@llamaindex/liteparse').then(({ models }) => models.pull('ocria-nano', { quiet: true }))"
 
 # --enable-source-maps: every entrypoint in this image (API, worker,
 # sync:workflows) reports stack frames as src/*.ts lines, not dist/*.js.

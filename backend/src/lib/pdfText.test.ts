@@ -55,16 +55,24 @@ function fakePdf(
   };
 }
 
+const ocrMocks = vi.hoisted(() => ({
+  ocrPdfPages: vi.fn(async () => new Map<number, string>()),
+}));
+
 vi.mock("pdfjs-dist/legacy/build/pdf.mjs", () => ({
   getDocument: (opts: unknown) =>
     (
       globalThis as { __fakePdf?: ReturnType<typeof fakePdf> }
     ).__fakePdf!.getDocument(),
 }));
+vi.mock("./pdfOcr", () => ({
+  ocrPdfPages: ocrMocks.ocrPdfPages,
+}));
 
 import {
   countPagesWithoutText,
   extractPdfText,
+  extractPdfTextForIndex,
   extractPdfTextForModel,
   textLayerNotice,
 } from "./pdfText";
@@ -501,5 +509,48 @@ describe("text layer detection", () => {
     };
     await extractPdfText(new ArrayBuffer(8));
     expect(destroy).toHaveBeenCalledTimes(2);
+  });
+
+  it("uses OCRia-nano output to populate scanned PDF pages and clear textless count", async () => {
+    withPdf([[item("Digital cover", 72, 700)], [], []]);
+    ocrMocks.ocrPdfPages.mockResolvedValueOnce(
+      new Map([
+        [2, "Scanned clause on page two"],
+        [3, "Scanned signature block"],
+      ]),
+    );
+
+    await expect(extractPdfTextForModel(new ArrayBuffer(8))).resolves.toBe(
+      "[Page 1]\nDigital cover\n\n[Page 2]\nScanned clause on page two\n\n[Page 3]\nScanned signature block",
+    );
+    expect(ocrMocks.ocrPdfPages).toHaveBeenCalledWith(
+      expect.any(ArrayBuffer),
+      [2, 3],
+      { outputFormat: "text", totalPages: 3 },
+    );
+
+    ocrMocks.ocrPdfPages.mockResolvedValueOnce(
+      new Map([
+        [2, "Scanned clause on page two"],
+        [3, "Scanned signature block"],
+      ]),
+    );
+    await expect(extractPdfTextForIndex(new ArrayBuffer(8))).resolves.toEqual({
+      text: "[Page 1]\nDigital cover\n\n[Page 2]\nScanned clause on page two\n\n[Page 3]\nScanned signature block",
+      textlessPageCount: 0,
+    });
+
+    ocrMocks.ocrPdfPages.mockClear();
+    await expect(countPagesWithoutText(new ArrayBuffer(8))).resolves.toBe(2);
+    expect(ocrMocks.ocrPdfPages).not.toHaveBeenCalled();
+  });
+
+  it("keeps the OCR notice only for pages that remain empty after OCR", async () => {
+    withPdf([[], []]);
+    ocrMocks.ocrPdfPages.mockResolvedValueOnce(new Map([[1, "Recovered page one"]]));
+
+    await expect(extractPdfTextForModel(new ArrayBuffer(8))).resolves.toBe(
+      "[Page 2 of this PDF has no text layer, so its content cannot be read. It is most likely scanned and needs OCR.]\n\n[Page 1]\nRecovered page one\n\n[Page 2]\n",
+    );
   });
 });

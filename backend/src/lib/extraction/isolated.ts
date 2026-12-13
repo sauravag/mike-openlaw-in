@@ -6,16 +6,19 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { execFile, spawn, type ChildProcess } from "node:child_process";
 import type { ExtractionOp, ExtractionOps } from "./ops";
-import { EXTRACTION_MAX_BYTES, ExtractionBusyError, ExtractionLimitError, extractionIsolated, extractionLauncher, extractionMemoryMb, extractionTimeoutMs } from "./limits";
+import type { OcrTask } from "./process";
+import { EXTRACTION_MAX_BYTES, EXTRACTION_MAX_TEXT_BYTES, ExtractionBusyError, ExtractionLimitError, extractionIsolated, extractionLauncher, extractionMemoryMb, extractionTimeoutMs } from "./limits";
 import { asExtractionFailure, extractionFailureFromWire, type ExtractionFailureWire } from "./failure";
 import { AppError } from "../appError";
+import { formatPdfIndexResult, formatPdfModelText, mergeOcrPages } from "../pdfText";
+import { formatPdfMarkdownPages } from "./documentMarkdown";
 
 export { EXTRACTION_MAX_BYTES, ExtractionBusyError, ExtractionLimitError } from "./limits";
 export { ExtractionParseError } from "./failure";
 
 type Result<K extends ExtractionOp> = Awaited<ReturnType<ExtractionOps[K]>>;
 export type ExtractInSlot = <K extends ExtractionOp>(op: K, bytes: ArrayBuffer, options?: { fileType?: string }) => Promise<Result<K>>;
-type Reply = { ok: true; result: unknown } | ({ ok: false; limited: boolean } & ExtractionFailureWire);
+type Reply = { ok: true; result: unknown; ocrTask?: OcrTask } | ({ ok: false; limited: boolean } & ExtractionFailureWire);
 
 /** Hard OS memory boundary on Linux, including native buffers. Fail closed if
  * prlimit is unavailable. Other platforms retain process/heap and input/output
@@ -98,12 +101,28 @@ async function startParser(): Promise<Parser> {
   const scratch = await mkdtemp(path.join(tmpdir(), "mike-extraction-"));
   // No application credentials or inherited NODE_OPTIONS in the parser.
   const env: NodeJS.ProcessEnv = {};
-  for (const name of ["PATH", "SystemRoot", "HOME", "LANG", "SOFFICE_BINARY_PATH", "LIBREOFFICE_BINARY_PATH", "LIBRE_OFFICE_EXE"]) {
+  for (const name of [
+    "PATH",
+    "SystemRoot",
+    "HOME",
+    "XDG_CACHE_HOME",
+    "LANG",
+    "SOFFICE_BINARY_PATH",
+    "LIBREOFFICE_BINARY_PATH",
+    "LIBRE_OFFICE_EXE",
+    "PDF_OCR_ENABLED",
+    "PDF_OCR_DPI",
+    "PDF_OCR_MAX_PAGES",
+  ]) {
     if (process.env[name] !== undefined) env[name] = process.env[name];
   }
   // Packaged desktop backends run under Electron's Node mode. Its executable
   // starts the GUI app again unless each parser child explicitly keeps Node mode.
   if (process.versions.electron) env.ELECTRON_RUN_AS_NODE = "1";
+  // Bound OCR virtual address space separately from the 1 GiB pdfjs child:
+  // ONNX Runtime + thread arenas reserve ~3.8 GiB virtual space while keeping
+  // physical RSS under ~600 MiB when run in small batches.
+  env.MIKE_EXTRACTION_CHILD = "1";
   env.TMPDIR = env.TMP = env.TEMP = scratch;
   // Avoid glibc arena reservations exhausting RLIMIT_AS at low actual usage.
   env.MALLOC_ARENA_MAX = "2";
@@ -127,6 +146,106 @@ async function startParser(): Promise<Parser> {
   return p;
 }
 
+async function runIsolatedOcr(
+  bytes: ArrayBuffer,
+  pageNumbers: number[],
+  totalPages: number,
+  outputFormat: "text" | "markdown",
+): Promise<Map<number, string>> {
+  const entry = path.join(__dirname, __filename.endsWith(".ts") ? "ocrProcess.ts" : "ocrProcess.js");
+  const launcher = extractionLauncher();
+  const nodeArgs = [
+    "--disable-wasm-trap-handler",
+    "--max-old-space-size=512",
+    ...(entry.endsWith(".ts") ? ["--require", require.resolve("tsx/cjs")] : []),
+    entry,
+  ];
+  const dataBytes = 2560 * 1024 * 1024;
+  const addressBytes = 6144 * 1024 * 1024;
+  const command = launcher ?? process.execPath;
+  const args = launcher
+    ? [`--data=${dataBytes}:${dataBytes}`, `--as=${addressBytes}:${addressBytes}`, "--core=0:0", "--", process.execPath, ...nodeArgs]
+    : nodeArgs;
+  const scratch = await mkdtemp(path.join(tmpdir(), "mike-ocr-"));
+  const env: NodeJS.ProcessEnv = {};
+  for (const name of [
+    "PATH",
+    "SystemRoot",
+    "HOME",
+    "XDG_CACHE_HOME",
+    "LANG",
+    "PDF_OCR_ENABLED",
+    "PDF_OCR_DPI",
+    "PDF_OCR_MAX_PAGES",
+  ]) {
+    if (process.env[name] !== undefined) env[name] = process.env[name];
+  }
+  if (process.versions.electron) env.ELECTRON_RUN_AS_NODE = "1";
+  env.TMPDIR = env.TMP = env.TEMP = scratch;
+  env.MALLOC_ARENA_MAX = "2";
+  env.OMP_NUM_THREADS = "1";
+  env.RAYON_NUM_THREADS = "1";
+
+  const child = spawn(command, args, {
+    env,
+    detached: process.platform !== "win32",
+    stdio: ["ignore", "ignore", "pipe", "ipc"],
+    serialization: "advanced",
+  });
+
+  return new Promise<Map<number, string>>((resolve) => {
+    let settled = false;
+    const finish = (entries: Array<[number, string]> = []) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timeout);
+      killParser(child);
+      resolve(new Map(entries));
+    };
+    const timeout = setTimeout(() => finish([]), extractionTimeoutMs());
+    child.once("error", () => finish([]));
+    child.once("close", () => {
+      void rm(scratch, { recursive: true, force: true }).catch(() => {});
+      finish([]);
+    });
+    child.once("message", (msg: { ok?: boolean; entries?: Array<[number, string]> }) => {
+      finish(msg?.ok && Array.isArray(msg.entries) ? msg.entries : []);
+    });
+    const send = () =>
+      child.send({ bytes, pageNumbers, totalPages, outputFormat }, (err) => {
+        if (err) finish([]);
+      });
+    child.once("spawn", send);
+  });
+}
+
+function finalizeOcrTask(task: OcrTask, ocrByPage: Map<number, string>): unknown {
+  if (task.op === "documentMarkdown") {
+    const merged = task.mdPages.map((page) => ({
+      ...page,
+      text: page.text || (ocrByPage.get(page.pageNum)?.trim() ?? ""),
+    }));
+    const text = formatPdfMarkdownPages(merged);
+    if (Buffer.byteLength(text) > EXTRACTION_MAX_TEXT_BYTES) {
+      throw new ExtractionLimitError("extracted text exceeds 16 MB");
+    }
+    return text;
+  }
+  const merged = mergeOcrPages(task.pages, ocrByPage);
+  if (task.op === "documentText") {
+    const result = formatPdfIndexResult(merged);
+    if (Buffer.byteLength(result.text) > EXTRACTION_MAX_TEXT_BYTES) {
+      throw new ExtractionLimitError("extracted text exceeds 16 MB");
+    }
+    return result;
+  }
+  const text = formatPdfModelText(merged);
+  if (Buffer.byteLength(text) > EXTRACTION_MAX_TEXT_BYTES) {
+    throw new ExtractionLimitError("extracted text exceeds 16 MB");
+  }
+  return text;
+}
+
 async function extractInChild<K extends ExtractionOp>(op: K, bytes: ArrayBuffer, options: { fileType?: string } = {}): Promise<Result<K>> {
   if (bytes.byteLength > EXTRACTION_MAX_BYTES) throw new ExtractionLimitError("source exceeds 150 MB");
   if (!extractionIsolated()) {
@@ -143,7 +262,7 @@ async function extractInChild<K extends ExtractionOp>(op: K, bytes: ArrayBuffer,
   clearTimeout(p.idle);
   reference(p, true);
   const { child } = p;
-  return new Promise<Result<K>>((resolve, reject) => {
+  const outcome = await new Promise<{ result: Result<K>; ocrTask?: OcrTask }>((resolve, reject) => {
     let reply: Reply | undefined;
     let failure: Error | undefined;
     let diagnostics = "";
@@ -170,7 +289,7 @@ async function extractInChild<K extends ExtractionOp>(op: K, bytes: ArrayBuffer,
       p.idle = setTimeout(() => retire(p), IDLE_SHUTDOWN_MS);
       p.idle.unref();
       reference(p, false);
-      resolve(reply.result as Result<K>);
+      resolve({ result: reply.result as Result<K>, ocrTask: reply.ocrTask });
     };
     // Before "spawn" the launcher itself failed; its errno stays on the cause.
     const onError = (error: Error) => {
@@ -181,7 +300,7 @@ async function extractInChild<K extends ExtractionOp>(op: K, bytes: ArrayBuffer,
       cleanup();
       void p.closed.then(() => {
         if (failure instanceof ExtractionLimitError) reject(failure);
-        else if (reply?.ok) resolve(reply.result as Result<K>);
+        else if (reply?.ok) resolve({ result: reply.result as Result<K>, ocrTask: reply.ocrTask });
         else if (reply) reject(reply.limited ? new ExtractionLimitError(reply.message) : extractionFailureFromWire(reply));
         else if (signal === "SIGABRT" || /out of memory|allocation failed|cannot allocate memory|failed to map segment|ENOMEM/i.test(diagnostics)) {
           reject(new ExtractionLimitError("parser memory budget exceeded"));
@@ -202,6 +321,21 @@ async function extractInChild<K extends ExtractionOp>(op: K, bytes: ArrayBuffer,
     child.once("close", onClose);
     if (p.started) send(); else child.once("spawn", send);
   });
+
+  if (!outcome.ocrTask) return outcome.result;
+
+  const totalPages =
+    outcome.ocrTask.op === "documentMarkdown"
+      ? outcome.ocrTask.mdPages.length
+      : outcome.ocrTask.pages.length;
+  const ocrByPage = await runIsolatedOcr(
+    bytes,
+    outcome.ocrTask.emptyPages,
+    totalPages,
+    outcome.ocrTask.outputFormat,
+  );
+  if (ocrByPage.size === 0) return outcome.result;
+  return finalizeOcrTask(outcome.ocrTask, ocrByPage) as Result<K>;
 }
 
 const MAX_WAITERS = 8;
