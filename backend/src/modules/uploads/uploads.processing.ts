@@ -62,8 +62,8 @@ type UploadSessionRow = {
     | "document_create"
     | "document_version_create"
     | "document_version_replace"
-    | "workflow_reference_create"
-    | "workflow_reference_replace";
+    | "skill_reference_create"
+    | "skill_reference_replace";
   destination: Record<string, unknown>;
   status: string;
 };
@@ -98,7 +98,10 @@ type UploadJobRow = {
 };
 
 export const UPLOAD_JOB_MAX_ATTEMPTS = 3;
-export const UPLOAD_JOB_LEASE_SECONDS = 30 * 60;
+// A running job renews its lease every minute (UPLOAD_WORKER_HEARTBEAT_MS),
+// so the lease only has to outlast a few missed renewals. It is how long a
+// job whose worker died waits before another worker takes it over.
+export const UPLOAD_JOB_LEASE_SECONDS = 5 * 60;
 // Same bounds as the background text jobs (documents.textJobs.ts): wait up
 // to a minute for the parser, then try again later without spending one of
 // the job's attempts.
@@ -113,7 +116,14 @@ const UPLOAD_WORKER_MAX_IDLE_POLL_MS = 15_000;
 const UPLOAD_WORKER_MAX_BACKOFF_MS = 30_000;
 const UPLOAD_WORKER_HEARTBEAT_MS = 60_000;
 const UPLOAD_SESSION_RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
-const UPLOAD_TEMP_RETENTION_MS = 2 * UPLOAD_JOB_LEASE_SECONDS * 1000;
+// Outlasts the longest a job may run (UPLOAD_JOB_WALL_CLOCK_MS, at most an
+// hour), so a running job's files are never removed from under it.
+const UPLOAD_TEMP_RETENTION_MS = 60 * 60 * 1000;
+// A job that has not renewed its lease for this long lost its worker, or ran
+// past its wall-clock budget.
+const UPLOAD_JOB_SILENT_MS = 3 * UPLOAD_WORKER_HEARTBEAT_MS;
+/** Jobs this process has reported as abandoned, so each is reported once. */
+const reportedAbandonedJobs = new Set<string>();
 const TERMINAL_UPLOAD_ERROR_CODES = new Set([
   "direct_upload_failed",
   "size_mismatch",
@@ -433,7 +443,7 @@ async function processCreatedDocument(
     | "standalone"
     | "project"
     | "library"
-    | "workflow";
+    | "skill";
   const projectId =
     scope === "project" ? (destination.project_id as string) : null;
   const folderId =
@@ -449,13 +459,13 @@ async function processCreatedDocument(
         null)
       : null;
   const libraryKind =
-    scope === "workflow"
-      ? "workflow_asset"
+    scope === "skill"
+      ? "skill_asset"
       : scope === "library"
         ? (destination.library_kind as "file" | "template")
         : "file";
-  const workflowId =
-    scope === "workflow" ? (destination.workflow_id as string) : null;
+  const skillId =
+    scope === "skill" ? (destination.skill_id as string) : null;
   const documentId = file.resource_id;
   const versionId = file.id;
 
@@ -466,16 +476,16 @@ async function processCreatedDocument(
   const resolvedOrg = await resolveContentOrgId(db, { projectId });
   if (!resolvedOrg.ok) throw new Error(resolvedOrg.detail);
   let orgId = resolvedOrg.orgId;
-  if (!orgId && workflowId) {
-    // A workflow asset belongs to its workflow's tenant: an org workflow's
-    // assets must survive their uploader's account the way the workflow does.
-    const { data: workflowRow, error: workflowError } = await db
-      .from("workflows")
+  if (!orgId && skillId) {
+    // A skill asset belongs to its skill's tenant: an org skill's
+    // assets must survive their uploader's account the way the skill does.
+    const { data: skillRow, error: skillError } = await db
+      .from("skills")
       .select("org_id")
-      .eq("id", workflowId)
+      .eq("id", skillId)
       .maybeSingle();
-    if (workflowError) throw new Error(workflowError.message);
-    orgId = (workflowRow as { org_id?: string | null } | null)?.org_id ?? null;
+    if (skillError) throw new Error(skillError.message);
+    orgId = (skillRow as { org_id?: string | null } | null)?.org_id ?? null;
   }
   if (!orgId && (scope === "standalone" || scope === "library")) {
     // Uploaded on its own: the workspace the session named, which was
@@ -515,7 +525,7 @@ async function processCreatedDocument(
       folder_id: folderId,
       library_kind: libraryKind,
       library_folder_id: libraryFolderId,
-      workflow_id: workflowId,
+      skill_id: skillId,
     },
     { onConflict: "id" },
   );
@@ -813,23 +823,23 @@ export async function processUploadFile(
           file,
           artifact,
         );
-      case "workflow_reference_create":
+      case "skill_reference_create":
         // Complete upload sessions created by the previous release using the
-        // standard workflow-asset document path.
+        // standard skill-asset document path.
         return await processCreatedDocument(
           db,
           {
             ...session,
             purpose: "document_create",
             destination: {
-              scope: "workflow",
-              workflow_id: session.destination.workflow_id,
+              scope: "skill",
+              skill_id: session.destination.skill_id,
             },
           },
           file,
           artifact,
         );
-      case "workflow_reference_replace":
+      case "skill_reference_replace":
         // A former replacement is retained as a new version so history is not
         // destroyed during a rolling deployment.
         return await processNewDocumentVersion(
@@ -1289,6 +1299,31 @@ export async function cleanupUploadSessions(db: Db): Promise<void> {
       .eq("status", "processing");
     if (fileError) throw fileError;
     await refreshUploadSessionStatus(db, job.session_id);
+  }
+
+  // Abandoned jobs are retried once their lease expires. Reported, so that
+  // how often a worker dies mid-job, and what it costs, can be seen.
+  const { data: abandonedJobs, error: abandonedError } = await db
+    .from("upload_processing_jobs")
+    .select("id, attempts, locked_at")
+    .eq("status", "running")
+    .lt("locked_at", new Date(now.getTime() - UPLOAD_JOB_SILENT_MS).toISOString())
+    .limit(20);
+  if (abandonedError) throw abandonedError;
+  if (reportedAbandonedJobs.size > 1000) reportedAbandonedJobs.clear();
+  for (const job of abandonedJobs ?? []) {
+    if (reportedAbandonedJobs.has(job.id)) continue;
+    reportedAbandonedJobs.add(job.id);
+    reportError(new AppError("upload.job_abandoned", "upload_job_stopped_renewing"), {
+      level: "warning",
+      fingerprint: ["upload-job-abandoned"],
+      tags: { component: "upload-worker", stage: "lease" },
+      extra: {
+        job_id: job.id,
+        attempts: job.attempts,
+        silent_seconds: Math.round((now.getTime() - Date.parse(job.locked_at)) / 1000),
+      },
+    });
   }
 
   const { data: sessions, error: sessionsError } = await db

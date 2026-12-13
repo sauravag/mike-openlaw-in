@@ -41,7 +41,7 @@ COPY --from=build /packages/contracts /packages/contracts
 RUN node -e "import('@llamaindex/liteparse').then(({ models }) => models.pull('ocria-nano', { quiet: true }))"
 
 # --enable-source-maps: every entrypoint in this image (API, worker,
-# sync:workflows) reports stack frames as src/*.ts lines, not dist/*.js.
+# sync:skills) reports stack frames as src/*.ts lines, not dist/*.js.
 # Release identity: the product version and the commit this image was built
 # from (docs/observability.md); Sentry tags events mike@<version>+<sha12>
 # unless SENTRY_RELEASE is set. Without MIKE_VERSION the version stamped from
