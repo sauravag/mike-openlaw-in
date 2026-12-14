@@ -18,6 +18,7 @@ import {
   openlawDocumentId,
   openlawSourceProvider,
   parseOpenLawDocumentId,
+  UNOFFICIAL_SOURCE_NOTE,
 } from "./sourceDocuments.openlaw";
 import { mcpResultCharsFor, sourceProviderFor } from "./sourceDocuments.providers";
 
@@ -105,7 +106,7 @@ describe("provider ownership", () => {
 });
 
 describe("extracting a source", () => {
-  it.each(["openlaw_sc", "openlaw_hc"])("accepts a %s judgment as a case", (source) => {
+  it.each(["openlaw_sc", "openlaw_hc", "openlaw_tribunal"])("accepts a %s judgment as a case", (source) => {
     const result = extract(
       { ...payload, source, metadata: { ...payload.metadata, case_id: "X" } },
       { ...context, arguments: { source, source_id: payload.source_id } },
@@ -139,6 +140,55 @@ describe("extracting a source", () => {
       expect(extract({ ...payload, url })).toBeNull();
     },
   );
+
+  describe("an unofficial copy", () => {
+    const hosted = {
+      ...payload,
+      source: "openlaw_statute",
+      source_id: "REG_MCA_x_s005",
+      data_type: "legislation",
+      url: "https://acts-india.vaquill.ai/REG_MCA_x/act.pdf",
+      official_source: false,
+    };
+    const args = { source: "openlaw_statute", source_id: "REG_MCA_x_s005" };
+
+    it("keeps the link, the only copy there is, and says it is unofficial", () => {
+      const result = extract(hosted, { ...context, arguments: args });
+
+      expect(result?.document.actions).toEqual([{ type: "link", url: hosted.url }]);
+      expect(result?.document.metadata).toContainEqual({
+        label: "Source",
+        value: UNOFFICIAL_SOURCE_NOTE,
+      });
+    });
+
+    it("says nothing for the government's own source", () => {
+      const result = extract({ ...payload, official_source: true });
+
+      expect(result?.document.metadata.map((m) => m.label)).not.toContain("Source");
+    });
+
+    it("says nothing when an older OpenLaw sends no flag at all", () => {
+      expect(extract()?.document.metadata.map((m) => m.label)).not.toContain("Source");
+    });
+  });
+
+  it("names the tribunal for a tribunal decision", () => {
+    const args = { source: "openlaw_tribunal", source_id: "drat:abab" };
+    const result = extract(
+      {
+        ...payload,
+        ...args,
+        metadata: { ...payload.metadata, case_id: "drat:abab", tribunal: "DEBT RECOVERY APPELLATE TRIBUNAL - DELHI" },
+      },
+      { ...context, arguments: args },
+    );
+
+    expect(result?.document.metadata).toContainEqual({
+      label: "Tribunal",
+      value: "DEBT RECOVERY APPELLATE TRIBUNAL - DELHI",
+    });
+  });
 
   it("surfaces the decision date as dated metadata", () => {
     expect(extract()?.document.metadata).toContainEqual({
