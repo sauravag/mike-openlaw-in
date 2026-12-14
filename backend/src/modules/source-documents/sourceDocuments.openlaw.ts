@@ -57,6 +57,9 @@ const SOURCE_TYPES = {
   openlaw_statute: "legislation",
   openlaw_sc: "case_law",
   openlaw_hc: "case_law",
+  // A tribunal decision (e.g. a Debts Recovery Appellate Tribunal final
+  // order). Case law, but persuasive only: a tribunal binds no court.
+  openlaw_tribunal: "case_law",
 } as const;
 
 type RecordValue = Record<string, unknown>;
@@ -171,8 +174,25 @@ function officialUrlOf(value: string | null): string | null {
   }
 }
 
+/**
+ * Shown on a document whose link is not the government's own page.
+ *
+ * OpenLaw cites some regulator instruments (every MCA notification, TRAI
+ * tariff orders, CBIC and others) by the PDF Vaquill hosts, because no
+ * government URL exists for them, and marks those `official_source: false`.
+ * The link is kept -- it is the only copy there is -- but a reader must not
+ * be left to assume it is the official text. Only an explicit `false`
+ * counts: an older OpenLaw sends no flag, and every source it served was
+ * official.
+ */
+export const UNOFFICIAL_SOURCE_NOTE =
+  "Unofficial copy hosted by Vaquill, not the government's own text. Check the official gazette before relying on it.";
+
 function metadataFor(payload: RecordValue | null): SourceDocumentMetadata[] {
   const metadata: SourceDocumentMetadata[] = [];
+  if (payload?.official_source === false) {
+    metadata.push({ label: "Source", value: UNOFFICIAL_SOURCE_NOTE });
+  }
   const source = record(payload?.metadata);
   const decisionDate = text(source?.decision_date, 32);
   if (decisionDate) {
@@ -182,6 +202,10 @@ function metadataFor(payload: RecordValue | null): SourceDocumentMetadata[] {
   if (caseId) metadata.push({ label: "Case", value: caseId });
   const courtCode = text(source?.court_code, 64);
   if (courtCode) metadata.push({ label: "Court", value: courtCode });
+  // A tribunal decision (openlaw_tribunal) names its tribunal; it binds no
+  // court, which the source type already tells the model.
+  const tribunal = text(source?.tribunal, 200);
+  if (tribunal) metadata.push({ label: "Tribunal", value: tribunal });
   return metadata;
 }
 
