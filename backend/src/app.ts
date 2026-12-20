@@ -26,6 +26,7 @@ import { sourceDocumentsRouter } from "./modules/source-documents/sourceDocument
 import { auditRouter } from "./modules/audit/audit.routes";
 import { usageRouter } from "./modules/usage/usage.routes";
 import { authRouter } from "./modules/auth/auth.routes";
+import { authMailboxKey } from "./modules/auth/auth.service";
 import { uploadSessionsRouter } from "./modules/uploads/uploads.routes";
 import {
   projectMemoryRouter,
@@ -64,15 +65,21 @@ function makeLimiter(options: {
   skip?: (req: express.Request) => boolean;
   keyGenerator?: (req: express.Request) => string;
   skipSuccessfulRequests?: boolean;
+  skipFailedRequests?: boolean;
+  /** False keeps the RateLimit and Retry-After headers off the response. */
+  headers?: boolean;
+  handler?: (req: express.Request, res: express.Response) => void;
 }) {
   return rateLimit({
     windowMs: options.windowMs,
     max: options.max,
-    standardHeaders: true,
+    standardHeaders: options.headers ?? true,
     legacyHeaders: false,
     skip: (req) => req.method === "OPTIONS" || options.skip?.(req) === true,
     keyGenerator: options.keyGenerator,
     skipSuccessfulRequests: options.skipSuccessfulRequests,
+    skipFailedRequests: options.skipFailedRequests,
+    handler: options.handler,
     // A machine code lets clients classify the failure without parsing
     // prose; the detail stays specific to the lane that was exhausted.
     message: rateLimitedBody(
@@ -137,6 +144,10 @@ const exportLimiter = makeLimiter({
   windowMs: hours(envInt("RATE_LIMIT_EXPORT_WINDOW_HOURS", 1)),
   max: envInt("RATE_LIMIT_EXPORT_MAX", 10),
   message: "Too many export requests. Please try again later.",
+  // The limiter runs before the router's requireAuth, so without this a
+  // request that is refused (no session, no access to the project) would
+  // spend the budget of everyone behind the same address.
+  skipFailedRequests: true,
 });
 
 const skillImportLimiter = makeLimiter({
@@ -199,6 +210,46 @@ const authMfaLimiter = makeLimiter({
   windowMs: minutes(envInt("RATE_LIMIT_AUTH_MFA_WINDOW_MINUTES", 15)),
   max: envInt("RATE_LIMIT_AUTH_MFA_MAX", 20),
   message: "Too many verification attempts. Please try again later.",
+});
+
+// Supabase Auth counts every message it sends (sign-up confirmation,
+// recovery, email change) against ONE hourly budget for the whole instance
+// (GOTRUE_RATE_LIMIT_EMAIL_SENT). Sign-up and password reset are anonymous,
+// so beyond the per-client limit above, one mailbox is mailed only a few
+// times an hour, whatever the client. See docs/deployment.md
+// "Authentication mail budget".
+//
+// A password reset answers 204 whatever happened (auth.routes.ts), so a
+// refused one answers 204 with no body too, and without the rate-limit
+// headers that would tell a mailbox's count or when it resets. Whether it is
+// refused depends only on how often the address was asked for, never on
+// whether it has an account. It is not byte-identical to a processed
+// request, which also sets the reset flow's cookie.
+const answersEveryRequestAlike: express.RequestHandler = (_req, res, next) => {
+  res.locals.uniformAuthMailAnswer = true;
+  next();
+};
+
+const authMailRecipientLimiter = makeLimiter({
+  windowMs: hours(1),
+  max: envInt("RATE_LIMIT_AUTH_MAIL_RECIPIENT_MAX_PER_HOUR", 5),
+  headers: false,
+  // A request naming no valid address mails nobody.
+  skip: (req) => authMailboxKey(req.body?.email) === null,
+  keyGenerator: (req) => `mailbox:${authMailboxKey(req.body?.email)}`,
+  // A refused sign-up (closed, an invalid or disposable address, or refused
+  // by Auth) sent nothing.
+  skipFailedRequests: true,
+  handler: (_req, res) => {
+    res.setHeader("Cache-Control", "private, no-store");
+    if (res.locals.uniformAuthMailAnswer === true) {
+      res.status(204).end();
+      return;
+    }
+    res.status(429).json(rateLimitedBody(
+      "Too many emails have been requested for this address. Use the newest one, or try again later.",
+    ));
+  },
 });
 
 app.disable("x-powered-by");
@@ -272,7 +323,7 @@ app.post("/word-chat", chatLimiter);
 // global 50mb ceiling out of reach of this endpoint. This parser runs before
 // the global one; body-parser skips a request whose body is already parsed,
 // so the smaller limit wins for this path.
-app.post(TOOL_RESULT_PATH, toolResultLimiter, express.json({ limit: "2mb" }));
+app.post(TOOL_RESULT_PATH, toolResultLimiter, express.json({ limit: "2mb", inflate: false }));
 app.post("/projects/:projectId/chat", chatLimiter);
 app.post("/tabular-review/:reviewId/chat", chatLimiter);
 app.post("/tabular-review/:reviewId/generate", chatLimiter);
@@ -315,17 +366,24 @@ app.delete("/user/account", dataDeleteLimiter);
 app.delete("/user/chats", dataDeleteLimiter);
 app.delete("/user/projects", dataDeleteLimiter);
 app.delete("/user/tabular-reviews", dataDeleteLimiter);
+app.delete("/user/library", dataDeleteLimiter);
+app.delete("/user/playbooks", dataDeleteLimiter);
+app.delete("/user/skills", dataDeleteLimiter);
+app.delete("/user/data", dataDeleteLimiter);
 
 // Registered ahead of the global JSON parser: the filesystem storage driver's
 // signed PUT streams its body straight to disk (see downloads.routes.ts), so
 // no body parser may consume it first — a .json upload otherwise would be.
 app.put("/download/signed/:token", blobUploadLimiter, blobUploadHandler);
 
-app.use(express.json({ limit: JSON_BODY_LIMIT }));
+app.use(express.json({ limit: JSON_BODY_LIMIT, inflate: false }));
 
 // Body-aware account throttling complements the per-IP login limiter. The key
 // is a one-way digest, so email addresses never enter the limiter store.
 app.post("/auth/login", authLoginAccountLimiter);
+// One mailbox count for both routes: the same limiter instance on each.
+app.post("/auth/password-reset", answersEveryRequestAlike, authMailRecipientLimiter);
+app.post("/auth/signup", authMailRecipientLimiter);
 
 app.use("/auth", authRouter);
 app.use("/chat", chatRouter);

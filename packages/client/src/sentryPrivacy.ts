@@ -51,7 +51,7 @@ export const DIAGNOSTIC_VOCABULARY: Record<string, ReadonlySet<string>> = Object
   install: 'community official',
   http_method: 'GET POST PUT PATCH DELETE HEAD OPTIONS',
   // Every code a server emits (packages/client/src/userError.ts CODE_KINDS) plus the client's own two.
-  error_code: 'internal_error network_error upstream_unavailable gateway_misconfigured schema_out_of_date rate_limited upload_session_control_rate_limit upload_session_poll_rate_limit upload_session_rate_limit_exceeded request_too_large upload_file_too_large upload_batch_too_large validation_failed invalid_request invalid_json password_too_short password_too_long email_address_invalid upload_incomplete missing_api_key provider_account_refused model_unavailable model_required authentication_failed session_expired cookie_session_required mfa_verification_required untrusted_origin review_running review_stale memory_revision_conflict upload_target_busy access_inherited ask_inputs_stale',
+  error_code: 'internal_error network_error upstream_unavailable gateway_misconfigured schema_out_of_date rate_limited upload_session_control_rate_limit upload_session_poll_rate_limit upload_session_rate_limit_exceeded request_too_large unsupported_encoding upload_file_too_large upload_batch_too_large validation_failed invalid_request invalid_json password_too_short password_too_long email_address_invalid upload_incomplete missing_api_key provider_account_refused model_unavailable model_required authentication_failed session_expired cookie_session_required mfa_verification_required untrusted_origin review_running review_stale memory_revision_conflict upload_target_busy access_inherited ask_inputs_stale',
   capture_source: 'exception console unhandled message',
   diagnostics_version: '2',
   build_mode: 'development production test',
@@ -149,6 +149,10 @@ const PINNED_FINGERPRINTS = new Set(['upstream-unavailable', 'api-unreachable', 
  * every cause, which put a prompt that outgrew the context window, a broken
  * image and a malformed tool schema in one unexplained issue.
  */
+// Providers state the reason at the start of the message, and the message is
+// whatever the endpoint sent: two of the expressions below backtrack on a long
+// one, so only this much of it is read.
+const PROVIDER_REASON_SCAN_LIMIT = 2000;
 const PROVIDER_REASONS: Array<[string, RegExp]> = [
   ['prompt_too_long', /prompt is too long|context(?:[ _]length|[ _]window)|maximum context|too many (?:input )?tokens|input is too long|exceeds the maximum number of tokens/i],
   ['invalid_image', /\bimage\b.*\b(?:invalid|could not|unable to|unsupported|not supported|not valid|exceeds|too large)|could not process image|invalid base64/i],
@@ -295,7 +299,8 @@ export function diagnosticErrorTags(error: unknown): Record<string, string | num
           ? [record(record(record(item.cause).data).error).type, sdkDefault ? undefined : item.type].find(type => typeof type === 'string' && ENUMS.provider_error_type!.has(type))
           : record(record(item.data).error).type ?? item.type;
         if (typeof providerType === 'string' && ENUMS.provider_error_type!.has(providerType) && tags.provider_error_type === undefined) tags.provider_error_type = providerType;
-        const reason = typeof item.message === 'string' ? PROVIDER_REASONS.find(([, pattern]) => pattern.test(item.message as string))?.[0] : undefined;
+        const reasonText = typeof item.message === 'string' ? item.message.slice(0, PROVIDER_REASON_SCAN_LIMIT) : undefined;
+        const reason = reasonText === undefined ? undefined : PROVIDER_REASONS.find(([, pattern]) => pattern.test(reasonText))?.[0];
         if (reason && tags.provider_reason === undefined) tags.provider_reason = reason;
       }
       if (item.code === 'sentry_test') tags.diagnostic_test = 'true';

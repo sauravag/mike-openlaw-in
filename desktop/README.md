@@ -22,7 +22,7 @@ it was interrupted and lets you continue.
 
 ### Build and test
 
-With Node 22.19 or newer, Go, and the macOS command line build tools installed,
+With Node 22.24 or newer, Go, and the macOS command line build tools installed,
 run from the repository root:
 
 ```sh
@@ -105,8 +105,9 @@ workspace.
 `dist:local` produces an ad-hoc signed developer build. A public drag-to-Applications
 download must use `dist:local:signed` with an Apple Developer certificate and
 notarization credentials.
-LibreOffice-dependent document conversions still require LibreOffice; chat,
-PDF/text reading and basic workspace operations do not require it.
+Legacy `.doc` and `.ppt` previews and text extraction still require
+LibreOffice; chat, PDF/text reading, `.docx`/`.pptx` viewing and basic
+workspace operations do not require it.
 
 When hosting the Mike web workspace, the desktop shell provides native menus,
 window-state persistence, in-app downloads, OAuth popups, and a connection
@@ -280,8 +281,8 @@ node scripts/check-app-size.mjs   # the packaged app's size per part, against it
 
 Packaging ships bundles, not dependency trees. `local:stage` bundles the
 backend with esbuild (`scripts/bundle-backend.mjs`): `dist/` holds `main.js`
-(the API and its worker threads) and the parser children `process.js` and
-`googleDriveExtractChild.js`, and `node_modules/` keeps only `pdfjs-dist` and
+(the API and its worker threads) and the parser child `process.js`, and
+`node_modules/` keeps only `pdfjs-dist` and
 the root of `@earendil-works/pi-codemode`, which load files beside their own
 modules, with their dependencies. The license files of the bundled packages ship
 beside the bundle (`dist/THIRD_PARTY_NOTICES.txt` in the backend). The bundles are not
@@ -291,9 +292,9 @@ minified; a stack frame's line in `main.js` follows a `// node_modules/...` or
 Known limits (deliberate v1 scope): password reset by email needs an SMTP
 server, so it's unavailable in local mode (stated on the connect screen);
 LLM calls still need a per-user API key (Settings → API Keys) or a local
-Ollama; docx→pdf renditions activate only if LibreOffice is installed (the
-supervisor auto-detects `/Applications/LibreOffice.app`) — without it the
-product falls back to client-side docx preview, as designed.
+Ollama; legacy `.doc`/`.ppt`→PDF renditions activate only if LibreOffice is
+installed (the supervisor auto-detects `/Applications/LibreOffice.app`).
+`.docx` and `.pptx` are always rendered client-side and never need it.
 
 `local:fetch` also downloads the upstream license/copyright files for the exact
 PostgreSQL, native packager, PostgREST and GoTrue versions, even when their binaries

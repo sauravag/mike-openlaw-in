@@ -1,6 +1,7 @@
 import { accessSync, constants, statSync } from "node:fs";
 import path from "node:path";
-import { extractionIsolated, extractionLauncher } from "./extraction/limits";
+import { extractionIsolated, extractionLauncher, extractionUserId } from "./extraction/limits";
+import { parserHelperProblem } from "./extraction/parserUser";
 
 function required(env: NodeJS.ProcessEnv, names: readonly string[]): string {
   for (const name of names) {
@@ -262,6 +263,31 @@ export function storagePublicEndpointWarnings(
   return [];
 }
 
+// RustFS's published root secret, which docker-compose.yml falls back to when
+// STORAGE_SECRET_KEY is unset.
+const RUSTFS_DEFAULT_SECRET = "rustfsadmin";
+
+/**
+ * Why the object store must not be served with these credentials, or null.
+ * Browsers reach `R2_PUBLIC_ENDPOINT_URL` (falling back to `R2_ENDPOINT_URL`)
+ * directly, so anywhere but loopback that S3 API is reachable by others, and
+ * RustFS's default secret would let anyone sign requests as its root user.
+ */
+function defaultStorageCredentialError(
+  env: NodeJS.ProcessEnv = process.env,
+): string | null {
+  if (env.R2_SECRET_ACCESS_KEY?.trim() !== RUSTFS_DEFAULT_SECRET) return null;
+  const endpointRaw =
+    env.R2_PUBLIC_ENDPOINT_URL?.trim() || env.R2_ENDPOINT_URL?.trim();
+  if (!endpointRaw) return null;
+  try {
+    if (LOOPBACK_HOST.test(new URL(endpointRaw).hostname)) return null;
+  } catch {
+    // An unparsable endpoint is not known to be loopback.
+  }
+  return "R2_SECRET_ACCESS_KEY is RustFS's published default while the storage endpoint browsers use is not loopback, so anyone who can reach it could read and replace every stored file. Set STORAGE_ACCESS_KEY and STORAGE_SECRET_KEY in the compose-root .env (npm run setup:secrets), or your object store's own keys (docs/deployment.md).";
+}
+
 /**
  * Why the isolated document parser cannot be launched, or [] when it can. On
  * Linux it runs through prlimit; an image without util-linux otherwise boots
@@ -272,12 +298,40 @@ export function storagePublicEndpointWarnings(
 export function extractionLauncherWarnings(
   env: NodeJS.ProcessEnv = process.env,
   platform: NodeJS.Platform = process.platform,
+  backendUserId: number | null = process.getuid?.() ?? null,
+  helperProblem: (helper: string, uid: number) => string | null = parserHelperProblem,
 ): string[] {
+  const warnings: string[] = [];
   const launcher = extractionIsolated(env) ? extractionLauncher(platform) : null;
-  if (!launcher || onPath(launcher, env.PATH)) return [];
-  return [
-    `${launcher} was not found on PATH: text extraction and DOCX uploads will fail. Install util-linux (the official backend image includes it; docs/deployment.md). Extraction recovers without a restart once it is on PATH.`,
-  ];
+  if (launcher && !onPath(launcher, env.PATH)) {
+    warnings.push(
+      `${launcher} was not found on PATH: text extraction and DOCX uploads will fail. Install util-linux (the official backend image includes it; docs/deployment.md). Extraction recovers without a restart once it is on PATH.`,
+    );
+  }
+  if (!extractionIsolated(env) || platform === "win32") return warnings;
+  const parserUser = extractionUserId(env);
+  const helper = env.MIKE_PARSER_HELPER?.trim();
+  if (helper && backendUserId === 0) {
+    warnings.push("The backend runs as root, so a bug that allows code execution in it controls the container. The official image runs it as mike-backend (10002); remove the user override (for example `user: root` in Compose).");
+  }
+  if (env.EXTRACTION_USER_ID?.trim() && parserUser === null) {
+    warnings.push("EXTRACTION_USER_ID must be the numeric id of a user other than root; the document parser runs as the backend's own user.");
+  } else if (parserUser !== null && backendUserId === parserUser) {
+    warnings.push(`The backend runs as the parser user (EXTRACTION_USER_ID=${parserUser}), so the document parser and LibreOffice share its user and a file that exploits a parser bug could read the backend's secrets. Run the backend as a user of its own (the official image runs it as mike-backend).`);
+  } else if (parserUser !== null && backendUserId !== 0 && !helper) {
+    warnings.push(`EXTRACTION_USER_ID is set, but this backend is neither root nor has the backend image's helper (MIKE_PARSER_HELPER), so it cannot start the document parser or LibreOffice as user ${parserUser}: text extraction, DOCX uploads and Office conversion will fail. Use the official image, run the backend as root, or unset EXTRACTION_USER_ID.`);
+  } else if (parserUser !== null && backendUserId !== 0 && helper) {
+    const problem = helperProblem(helper, parserUser);
+    if (problem) {
+      warnings.push(`The backend cannot start the document parser or LibreOffice as user ${parserUser}, so text extraction, DOCX uploads and Office conversion will fail: ${problem} See "The parser's own user" in docs/deployment.md for what the container runtime must allow.`);
+    }
+  } else if (parserUser === null && backendUserId === 0) {
+    warnings.push("The document parser runs as root, like the backend, so a file that exploits a parser bug could read the backend's secrets. Set EXTRACTION_USER_ID to an unprivileged user's id (the official image sets it; docs/deployment.md).");
+  }
+  if (env.SOFFICE_JAIL_DIR?.trim() && platform === "linux" && !helper && (backendUserId !== 0 || parserUser === null)) {
+    warnings.push("SOFFICE_JAIL_DIR is set, but LibreOffice is only confined to it by a backend running as root with EXTRACTION_USER_ID set: it runs in the backend's own filesystem and can read any file its user can (docs/deployment.md).");
+  }
+  return warnings;
 }
 
 // Resolved the way spawn() will (no shell); empty entries are skipped rather
@@ -426,6 +480,9 @@ export function validateRuntimeConfiguration(
       'LLM_PROVIDER_DATA_RETENTION must be "deny" (the default) or "allow"',
     );
   }
+
+  const storageCredentialError = defaultStorageCredentialError(env);
+  if (storageCredentialError) errors.push(storageCredentialError);
 
   const errorsBeforeProductionChecks = errors.length;
   if (env.NODE_ENV === "production") {
