@@ -17,14 +17,18 @@ const resources = path.join(app, "Contents", "Resources");
 // Budgets sit a little above the sizes measured when they were set (total
 // 743, backend 85, frontend 152, shell 1). Raise one deliberately, with the
 // reason, when the app has to grow.
+// 2026-12-20: backend 85 -> 146 and total 743 -> 816 measured, for local OCR
+// of scanned PDFs (OCRia-nano): @llamaindex/liteparse stays installed with
+// its platform's native binary (26 MiB) and its own bundled Linux files
+// (34 MiB), kept as shipped.
 const PARTS = [
   { name: "Electron framework", dir: path.join(app, "Contents", "Frameworks") },
   { name: "Shell (app.asar)", dir: path.join(resources, "app.asar"), budget: 10 },
   { name: "Services (Postgres, PostgREST, GoTrue)", dir: path.join(resources, "local-stack", "bin") },
-  { name: "Backend", dir: path.join(resources, "local-stack", "app", "backend"), budget: 100 },
+  { name: "Backend", dir: path.join(resources, "local-stack", "app", "backend"), budget: 155 },
   { name: "Frontend", dir: path.join(resources, "local-stack", "app", "frontend"), budget: 165 },
 ];
-const TOTAL_BUDGET = 780;
+const TOTAL_BUDGET = 830;
 
 const counted = new Set();
 function diskUsage(target) {
