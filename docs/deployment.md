@@ -8,15 +8,17 @@ To run everything on Vercel with a Marketplace Supabase project instead, see
 
 ## Prerequisites
 
-- Node.js 22.19 or newer. The backend's HTTP client (undici 8) needs it;
-  an older 22.x crashes at boot inside `undici/lib/interceptor/decompress.js`.
+- Node.js 22.24 or newer, the release with Node's security fixes of
+  9 December 2026. The backend refuses to start on an older Node.
 - npm and Git
 - A Supabase project
 - A Cloudflare R2, MinIO, or other S3-compatible bucket
 - At least one supported model-provider API key, or an accessible Ollama server
 - Optional: CourtListener bulk data for case-law tools without a token (each
   user can instead add their own CourtListener token in Settings > Connectors)
-- LibreOffice when DOC/DOCX-to-PDF conversion is required
+- LibreOffice for legacy `.doc` and `.ppt` files (their PDF preview and text
+  extraction). `.docx` and `.pptx` files are rendered in the browser and never
+  need it.
 
 ## Database setup
 
@@ -132,6 +134,38 @@ count is replicas × classes × 15-minute windows, not the number of failed
 requests; the quiet repeats are counted in an `[upstream-unavailable] still
 failing` log line at most once a minute.
 
+### Upgrading to the non-root backend image
+
+From this release the backend image runs as `mike-backend` (uid 10002) instead
+of root, and starts the document parser and LibreOffice as `mike-parser`
+through a setuid helper. For a Compose install nothing needs to change:
+`docker compose up` creates the new `storage_cors_policy` volume, which the
+image's user can write, and the old `<project>_storage_cors` volume is no
+longer used (`docker volume rm <project>_storage_cors` removes it). Other
+deployments should check that:
+
+- the runtime allows setuid and keeps `CAP_SETUID`, `CAP_SETGID` and
+  `CAP_SYS_CHROOT` (see "The parser's own user");
+- the container's user is not overridden with an explicit group such as
+  `10002:10002`;
+- every directory the backend writes to (`STORAGE_FS_ROOT`,
+  `RAW_LLM_STREAM_LOG_DIR`, any bind mount) is writable by uid 10002.
+
+The startup log names each of these problems if it finds one. To go back to
+the previous behaviour without rebuilding, run the backend container as root
+(`user: "0"` in Compose, `--user 0` with `docker run`): conversions use the
+old root path and a warning is logged. That path still needs `chroot`: on a
+host that does not grant `CAP_SYS_CHROOT`, Office conversion is unavailable
+as root too, because LibreOffice is never run outside its jail.
+
+OCR reads scanned pages in its own process, after the parser, and always as
+the parser user: through the helper in the image, or as `EXTRACTION_USER_ID`
+from a backend running as root. Where it cannot be started as the parser
+user, OCR is skipped and logged, never run as the backend's own user, and
+scanned pages stay without text. The image keeps the OCRia-nano model in
+`LITEPARSE_MODEL_DIR=/opt/liteparse/models`, read-only and readable by both
+users; outside the image, set it to a directory the parser user can read.
+
 ### Before upgrading: secrets copied from the template
 
 The backend refuses to start when `DOWNLOAD_SIGNING_SECRET` or
@@ -190,6 +224,15 @@ the local demo keys are accepted. A production deployment is affected when:
   4. Restart the stack. Access tokens issued under the old secret stop
      validating, so users may have to sign in again; stored data is
      unaffected.
+
+A Compose install whose `R2_PUBLIC_ENDPOINT_URL` is not loopback must also
+replace the object store's default credentials before upgrading: storage and
+the backend now refuse RustFS's published default secret there. Run
+`npm run setup:secrets` (or set `STORAGE_ACCESS_KEY` and `STORAGE_SECRET_KEY`
+in the compose-root `.env`) and run `docker compose up -d`; see
+"Object-storage CORS for direct uploads". Stored files are unaffected.
+`R2_ACCESS_KEY_ID` and `R2_SECRET_ACCESS_KEY` in an env file do not change
+them under Compose.
 
 Plan for these effects when replacing existing secrets; changing the
 environment does not re-encrypt stored credentials:
@@ -454,6 +497,129 @@ The deadline covers parsing, not storage/database I/O. No new migration is
 needed beyond #721's `20261027_01_document_text_failed_jobs.sql`.
 `EXTRACTION_ISOLATION=off` bypasses subprocess protection for tests/emergencies.
 
+### The parser's own user
+
+The parser runs files from users, the web and Google Drive through PDF,
+Office and LibreOffice code. Its environment is emptied, but on Linux a process can read
+the environment of any process running as the same user from
+`/proc/<pid>/environ`, so a parser running as the backend's user could read
+the backend's secrets. `EXTRACTION_USER_ID` names the numeric user (and group)
+id the parser runs as instead; it can write only to its scratch directory.
+
+| Deployment | What to do |
+| --- | --- |
+| Backend Docker image (Cloudflare, Compose, Vercel) | Nothing, if the runtime allows what is listed below. The image runs the backend as `mike-backend` (10002), creates `mike-parser` (10001), sets `EXTRACTION_USER_ID=10001`, and starts the parser and LibreOffice as that user through a small setuid helper (`MIKE_PARSER_HELPER`). |
+| Your own image or a Linux host, backend as root | Create an unprivileged user and group with the same id, and set `EXTRACTION_USER_ID` to it. |
+| Backend not running as root, outside the image | Leave it unset: only root can start a process as another user, so text extraction, DOCX uploads and Office conversion fail when it is set. The parser then shares the backend's user and can read its environment; to close that, use the image or run the backend as root with a parser user. |
+
+The backend image's helper (`backend/office/as-parser.c`, installed at
+`/usr/local/libexec/mike-as-parser`, owned by root and runnable only by
+`mike-backend`'s group) becomes `mike-parser` before it does anything the
+backend asks: start the parser, start OCR on a PDF's textless pages
+(OCRia-nano, `ocr MiB`), start LibreOffice inside the jail described below,
+or stop or clean up after them. Its program paths are fixed and it
+passes on only a fixed list of environment variables. The backend cannot
+signal the parser or LibreOffice itself, and they cannot read or signal the
+backend. For it to work, the container runtime must allow:
+
+- setuid: no `--security-opt no-new-privileges`, no Compose
+  `security_opt: [no-new-privileges:true]`, no Kubernetes
+  `allowPrivilegeEscalation: false`, and no `nosuid` mount of the image's
+  filesystem;
+- the `CAP_SETUID`, `CAP_SETGID` and `CAP_SYS_CHROOT` capabilities, which
+  Docker grants by default;
+- the image's user `10002` (or `mike-backend`) with no explicit group:
+  `10002:10002` drops the `mike-parser` group the backend needs to share each
+  conversion's workspace. On Kubernetes, if the image's groups are not
+  applied, add `10001` to `supplementalGroups`.
+
+When the runtime does not allow it, the backend never falls back to running
+the parser or LibreOffice as its own user: text extraction and Office
+conversion fail as unavailable.
+
+The backend and worker log a warning at startup when the parser would run as
+root, when `EXTRACTION_USER_ID` is not a numeric id other than 0, when it is
+set but the backend can neither switch to it nor use the image's helper, when
+the helper cannot switch users or enter the jail (with the helper's reason),
+when the backend runs as the parser user, and when the image is run as root.
+
+To check a running container: `docker exec <backend> id` shows uid 10002 and
+group 10001, and `docker exec <backend> /usr/local/libexec/mike-as-parser
+check` prints `10001`.
+
+LibreOffice conversions follow the same rule wherever they start (upload
+processing, previews, copied versions). Only legacy `.doc` and `.ppt` files
+are converted: `.docx` and `.pptx` are rendered in the browser from their own
+bytes, so neither an upload nor a generated file of those types reaches
+LibreOffice. `soffice` gets an environment built
+from a short allowlist with no application variable in it, runs as the parser
+user, uses a throwaway profile that refuses linked content, macros and
+HTTP(S), and works in a scratch directory that is removed afterwards. The
+workspace stays the backend's: it is shared with the parser user's group only,
+its directories are sticky so LibreOffice cannot replace what the backend
+made, and the converted file is read only if it is a regular file of its own,
+never through a link. The backend reads what a file is from its bytes and
+names the importer; a file that is not Word, PowerPoint or RTF is not given to
+LibreOffice, so it is stored without a PDF rendition. Word and PowerPoint
+files of every generation back to Word 2 and PowerPoint 4 are recognised. A
+web page, plain text, Word 2003 XML or OpenDocument file saved under a `.doc`
+or `.ppt` name is not, and gets no rendition.
+
+A document can still make LibreOffice open a local file, so the backend image
+also confines it. The image builds `/opt/mike-soffice-jail`, a directory
+holding hard links to the system files LibreOffice needs and nothing of the
+application's; each conversion runs under `chroot` in it, with its scratch
+directory in the jail's `/var/tmp`. The image's helper always uses that jail.
+`SOFFICE_JAIL_DIR` (set by the image to the same directory) names the jail
+for a backend that runs as root instead.
+Inside, there is no `/proc`, no application directory, no mounted secret, and
+no way to list other conversions' scratch directories. With a jail, legacy
+`.doc` and `.ppt` files are converted by the backend and their PDF is read by
+the parser, because the parser's user cannot use `chroot`.
+
+| Deployment | LibreOffice is confined |
+| --- | --- |
+| Backend Docker image, as shipped | Yes. Without `CAP_SYS_CHROOT` (or setuid), a warning is logged at startup and Office conversion fails as unavailable; LibreOffice never runs unconfined. In an image built without `mknod` (Vercel, a rootless builder), the helper makes the jail's `/dev/null` and `/dev/urandom` itself, which needs `CAP_MKNOD`; without it the same warning names the reason. |
+| Backend Docker image, run as root (`user: "0"`) | Yes, if the host permits `chroot`. If it does not, the backend logs a warning that starts with `[convert]` on the first conversion and Office conversion fails as unavailable; LibreOffice never runs outside the jail. The same happens if the jail's scratch directory is not writable or a program is missing from it. |
+| Backend Docker image built without `mknod` (Vercel, a rootless builder), run as root | The build cannot make the jail's `/dev/null` and `/dev/urandom`, so the backend makes them on its first conversion. That needs `CAP_MKNOD` (Docker grants it by default) and a writable jail; without them it logs a warning that names the missing node and Office conversion fails as unavailable. |
+| Your own image or host | No, unless you build a jail the same way (`backend/Dockerfile`) and set `SOFFICE_JAIL_DIR`. |
+
+### Office conversion in the backend image
+
+The image ships LibreOffice from Debian 13 and refuses to build with a
+version older than the first fix for CVE-2026-63278.
+
+Every conversion, in the jail or not, also starts through a launcher
+(`backend/office/launcher.c`) that applies kernel limits before LibreOffice
+runs. In the image as shipped, the helper enters the jail, becomes the
+parser user for good and only then starts the jail's copy of the launcher,
+so the same LibreOffice process is in the jail, runs as the parser user and
+is under the launcher's limits; the helper's copy cannot be turned off. A
+backend run as root starts the launcher through `chroot`. It requires an unprivileged converter, Linux Landlock ABI 3 or later,
+and permission to install a seccomp filter. Check the container host as well
+as the image. The launcher refuses to convert if it cannot apply the policy,
+and the conversion is reported as unavailable; uploads can still be stored
+without a PDF preview.
+
+The image sets `MIKE_OFFICE_LAUNCHER` for the API, worker and parser. Leave
+that setting and `TMPDIR=/var/tmp` intact. Each conversion works in a private
+directory and can read only its runtime libraries, fonts and configuration.
+LibreOffice can create and remove its local IPC socket in `/tmp`. Keep
+document storage outside that directory. The launcher denies network socket
+creation. Standalone installations using `SOFFICE_BINARY_PATH` do not get
+the image's Linux policy.
+
+Run the smoke test from the repository root on the target runtime before
+rolling out a new image. It exercises all three conversion paths with
+synthetic input, and checks that files a presentation links to stay out of
+the converted output. Run it as the image's user, and as root too if you
+keep `user: "0"` as your rollback.
+
+```sh
+docker run --rm -i --network none --entrypoint node mike-backend - < scripts/test-office-conversion.cjs
+docker run --rm -i --network none --user 0 --entrypoint node mike-backend - < scripts/test-office-conversion.cjs
+```
+
 ## Environment
 
 Copy the maintained examples:
@@ -504,6 +670,94 @@ The first deployment intentionally signs out sessions created by older builds:
 the web app deletes legacy Supabase local/session-storage entries and the Word
 add-in deletes legacy OfficeRuntime access/refresh tokens. Users authenticate
 once to establish the new cookie; tokens are not copied through JavaScript.
+
+### Secrets by role
+
+The API, the background worker, the skill sync and the deployment's setup
+steps run from one image. Each is started with only the secrets it reads.
+`backend/src/lib/roleSecrets.ts` is the list; a test fails when it and the
+source disagree.
+
+| Role | What runs | Secrets it holds |
+| --- | --- | --- |
+| `api` | `node dist/index.js` | Supabase keys, storage, Redis, model-provider and search keys, OAuth client secrets, the signing and encryption secrets, `AUTH_HANDOFF_ENCRYPTION_SECRET` |
+| `worker` | `node dist/worker.js`, or a thread of the API | The same, without `SUPABASE_PUBLISHABLE_KEY` and `AUTH_HANDOFF_ENCRYPTION_SECRET`: a job never authenticates a browser |
+| `skill-sync` | `npm run sync:skills` | `SUPABASE_SECRET_KEY`, storage, `DOWNLOAD_SIGNING_SECRET`, `MIKE_SKILLS_GITHUB_TOKEN` |
+| `storage-cors` | `docker/storage-cors.mjs` | None |
+| `bootstrap` | `scripts/migrate.sh`, first-account setup | `DATABASE_URL` (and `PGPASSWORD`, when the URL has no password) and the Supabase keys |
+
+No serving process holds `DATABASE_URL`, `MIKE_ADMIN_PASSWORD` or the skill
+catalog's GitHub token, and no setup step holds a model-provider key.
+
+Two things enforce this:
+
+- `backend/scripts/run-role.sh <role> <command>` starts the command without
+  the secrets the role is not granted. The image's default command, the
+  Compose services and `scripts/vercel-start.sh` all use it. Start your own
+  processes the same way, for example
+  `bash scripts/run-role.sh worker node dist/worker.js`. `serving` stands for
+  `api`, or `api,worker` unless `WORKERS_MODE=none`.
+- Each process also removes them from its own environment as it starts, which
+  covers an install that keeps everything in `backend/.env`.
+
+With the default `WORKERS_MODE=thread`, the worker threads share the API's
+process, so that process holds both roles' secrets. Each thread's own
+environment still has only the worker's. To keep the API's sign-in secrets
+out of the process that runs jobs, run the worker separately
+([Background jobs and Redis](#background-jobs-and-redis)).
+
+The API and the worker keep variables this list does not name, because a
+model configuration may name any variable as its key
+(`MIKE_MODEL_CONFIG_JSON`). The other roles drop any unlisted variable whose
+name looks like a secret (`*_KEY`, `*_SECRET`, `*_TOKEN`, `*_PASSWORD`,
+database URLs).
+
+A worker or skill sync that is missing a secret it needs stops at startup and
+names the variable, as the API already did. A secret meant for another role
+is ignored, set or not.
+
+### Deleting stored credentials nobody uses
+
+Mike stores credentials people connect: saved model provider, search and
+CourtListener keys, remote MCP connectors with a token or headers, and Google
+Drive, Gmail and Calendar connections. Each records when it was last used (at
+most once an hour). Set `STORED_CREDENTIAL_MAX_IDLE_DAYS` to a whole number of
+days to delete the ones unused for longer; the person connects again to carry
+on. The background sweep (every
+`STALE_SWEEP_INTERVAL_MS`) does the deleting and logs how many it removed from
+each table.
+
+It is off by default: unset, blank or not a whole number of days deletes
+nothing. A credential's idle time counts from its last use or its last change,
+whichever is later, and never from before tracking began: nothing is deleted
+until the period has passed since 2026-12-15 and since this deployment
+applied `20261215_07_stored_credential_last_used.sql`.
+
+What counts as use differs by kind:
+
+- **Connectors and Google connections** are used when Mike calls the service
+  with them: a remote MCP server is contacted, or a Drive, Gmail or Calendar
+  request is made.
+- **Saved keys** (model provider, search, CourtListener) are used when they
+  are loaded to run work, such as a chat turn or a review. All of a person's
+  or organization's enabled keys are loaded together, so each of them counts
+  as used whether or not that piece of work calls its provider. A saved key
+  for a provider nobody calls therefore expires only once its owner stops
+  running work altogether, not while they keep working with other providers.
+
+Showing a list of configured models does not count as use, and neither does
+the background refresh of a connector's OAuth token. Saving a key again,
+reconnecting, or changing a connection's settings counts as a change and
+restarts the period.
+
+A saved key whose provider its owner turned off is never loaded, so it is
+never used. When it goes idle its secret is erased, but the provider stays off
+for that person or organization, the deployment's own key included, until
+they turn it back on or save a new key.
+
+A deleted remote MCP connector goes with its tool list and tool-call audit
+log, as when its owner removes it. Google grants are removed from Mike only;
+they are not revoked at Google.
 
 ### Object-storage CORS for direct uploads
 
@@ -565,8 +819,17 @@ browser uploads work from anywhere other than the machine running the stack:
   (`https://mike.example/storage`): the URL is signed path-style, so the
   prefix is part of the signature, and a proxy that strips it breaks the
   signature (403) while one that keeps it makes storage look for a bucket
-  named `storage` (404). The storage port itself is bound to `127.0.0.1` because it carries the
-  default admin credentials; do not publish it directly.
+  named `storage` (404). Forwarding a public host to `storage:9000` publishes
+  the whole S3 API, so its root credentials are what protect every stored
+  file. Before setting a non-loopback `R2_PUBLIC_ENDPOINT_URL`, give storage
+  its own credentials: `npm run setup:secrets` writes a random
+  `STORAGE_ACCESS_KEY` and `STORAGE_SECRET_KEY` to the compose-root `.env`
+  (or set your own), and the next `docker compose up` applies them to
+  storage, `createbucket`, `skill-sync` and the backend together; stored files
+  are kept. Left unset they are RustFS's published default pair, and then
+  the `storage-guard` job stops storage from starting and the backend refuses
+  to boot while `R2_PUBLIC_ENDPOINT_URL` is not loopback. Do not publish the
+  storage port itself (it is bound to `127.0.0.1`).
 
 On boot the backend logs a `[storage]` warning when `FRONTEND_URL` is not a
 loopback address but the public storage endpoint is loopback, a bare service
@@ -701,6 +964,223 @@ test every link against the deployed frontend before inviting users. Existing
 deployments must also apply the latest migration so confirmed email changes are
 mirrored into `user_profiles`.
 
+### Mailed codes and attempt limits
+
+Every link Supabase Auth mails (signup confirmation, email change, password
+recovery) carries a numeric code, and Auth's `/verify` endpoint also accepts
+that code typed together with the address. A code is only as strong as the
+number of guesses allowed during its lifetime: a 6-digit code that stays
+valid for 24 hours, with unlimited attempts, can be found in under an hour
+from one machine. Shares and organization invitations are matched to a
+confirmed address, so a guessed confirmation code also hands over whatever
+was shared with that address.
+
+**Bundled Docker Compose Auth.** `docker-compose.yml` and
+`supabase/gateway.conf` set this up:
+
+- 10-digit codes (`GOTRUE_MAILER_OTP_LENGTH`, the most Auth accepts; Mike has
+  no screen that takes a typed code) that expire after 10 minutes
+  (`GOTRUE_MAILER_OTP_EXP`, default `600`; raise it in the root `.env` if
+  your users read mail later, up to `3600`).
+- Auth's own per-client limits (`GOTRUE_RATE_LIMIT_VERIFY`,
+  `GOTRUE_RATE_LIMIT_TOKEN_REFRESH`, `GOTRUE_RATE_LIMIT_OTP`). Auth applies
+  them only when `GOTRUE_RATE_LIMIT_HEADER` names a header carrying the client
+  address; the gateway overwrites `X-Mike-Client-IP` with the caller's
+  address on every request.
+- Per-client nginx limits on `/auth/v1/verify` (10 a minute) and
+  `/auth/v1/token` (30 a minute), answering `429`.
+- Backoff on failed `/auth/v1/verify` attempts, described below.
+- GoTrue's own `/auth/v1/signup` is not served on the public gateway port.
+  Accounts are created through Mike (`POST /api/auth/signup`), which takes an
+  email address only: the password is chosen after opening the mailed link,
+  so an account never carries a password picked by someone without the
+  mailbox. The backend reaches Auth through the gateway's internal listener
+  (`http://gateway:8001`), which Compose does not publish.
+- Nor are Auth's other anonymous mail endpoints (`/auth/v1/otp`,
+  `/auth/v1/recover`, `/auth/v1/magiclink`, `/auth/v1/resend`); see
+  "Authentication mail budget" below. Mike's own screens never call them.
+
+**Backoff on failed attempts.** A flat limit alone lets one client keep
+trying a code at the limit's rate for as long as it likes. The gateway also
+counts the attempts Auth refuses (a wrong or expired link or code; successful
+ones are never counted) and makes each further failure cost more time:
+
+| Failures in a row | Wait before the next attempt |
+|---|---|
+| 1 to 4 | none |
+| 5 | 30 seconds |
+| 6, 7, 8 | 1, 2, 4 minutes |
+| 9 or more | 5 minutes |
+
+The longest wait is shorter than the 10 minutes a mailed link is valid
+(`GOTRUE_MAILER_OTP_EXP`), so a link that arrives while its owner is waiting
+is still valid when the wait ends. Keep `$mike_verify_max_wait_seconds` below
+that lifetime if you change either.
+
+An attempt made during the wait answers `429` with a `Retry-After` header
+and is not passed to Auth, so it cannot test a code and does not lengthen the
+wait. Nobody is locked out for good: when the wait is over the next attempt
+goes through, a correct link or code clears the record, and the record is
+forgotten one hour after the last failure. Someone who opens a stale link a
+few times, or opens the same link twice, never reaches a wait.
+
+Failures are counted under two keys:
+
+- **The client address**, for links and typed codes alike (an IPv6 address
+  counts as its /64). With the numbers above one address gets at most 9
+  attempts during a code's 10 minutes, and at most about 12 an hour after
+  that, against about 110 and 600 under the flat limit alone. A code has
+  10^10 values.
+- **The address a typed code is for**, whatever client sends it. Guesses
+  typed against one mailbox from many client addresses share one record, so
+  spreading them does not help. The mailed **link** carries a hash instead of
+  the address and is not held back by this key: while someone else is
+  guessing codes for an address, its owner can still open the link. Only a
+  correct code *typed* for that address has to wait, for 5 minutes at most,
+  and Mike has no screen that takes a typed code.
+
+What this does not cover: someone who knows an address can compute the hash
+a link would carry for each code and try those from many client addresses.
+Those attempts name no address, so only the per-client record and the flat
+limits apply to each. Reaching a 1% chance of hitting a live code for one
+account within a day takes several hundred thousand client addresses, each
+kept at it all day.
+
+The numbers are `js_var` lines near the top of `supabase/gateway.conf`
+(`$mike_verify_free_failures`, `$mike_verify_base_wait_seconds`,
+`$mike_verify_max_wait_seconds`, `$mike_verify_quiet_seconds`); recreate the
+`gateway` container after changing them. The logic is
+`supabase/verify_backoff.js`, run by nginx's njs module: Compose pins the
+gateway image to a release line that ships it and loads it on the command
+line. The record is kept in the gateway's memory, shared by its worker
+processes, and starts empty when the container restarts. If you run more
+than one gateway, each keeps its own. Refusals are logged by the gateway
+(`docker compose logs gateway | grep "verify backoff"`).
+
+The gateway keys its limits on the TCP peer address. If you put your own
+reverse proxy (Traefik, Caddy, a load balancer) in front of the gateway, every
+user then shares the proxy's address and its budget. Add `set_real_ip_from
+<proxy address or range>;` and `real_ip_header <header>;` to the public server
+in `supabase/gateway.conf`, naming a header your proxy **overwrites** with
+the client address. Never trust a header the client itself can send.
+
+Existing Compose deployments get these settings only when the `auth` and
+`gateway` containers are recreated with the new files and the backend picks
+up its new `SUPABASE_URL`:
+
+```bash
+git pull   # or update docker-compose.yml, supabase/gateway.conf and supabase/verify_backoff.js
+docker compose up -d --force-recreate auth gateway backend skill-sync
+```
+
+If you copy the files instead of pulling, `supabase/verify_backoff.js` must
+sit next to `gateway.conf` before the gateway starts: without it nginx
+refuses the configuration and the gateway does not come up.
+
+If you run the backend outside this Compose file but against its gateway,
+point its `SUPABASE_URL` at a gateway address it can reach on port 8001 (keep
+that port private), or sign-up will answer `404`. Links mailed before the
+change keep their old length and expiry until they are used or expire.
+
+Accounts that signed up before this change and never confirmed their address
+still carry the password typed at sign-up. Migration
+`20261215_01_clear_unconfirmed_signup_passwords.sql` removes it, on the bundled
+stack and on hosted Supabase alike, so nobody can sign in to such an account
+with a password chosen before the mailbox was proven. Their owners sign up
+again (or open the link they already have, if it is still valid) and choose a
+password after confirming. Confirmed accounts are not touched.
+
+**Hosted Supabase.** The repository does not set a hosted project's Auth
+settings. Check these in the Supabase dashboard:
+
+- **Authentication > Rate Limits**: keep "Token verifications" (per 5 minutes
+  per IP) and "Sign-ups and sign-ins" at their defaults (30) or lower.
+- **Authentication > Providers > Email**: keep "Confirm email" and "Secure
+  email change" on; set "Email OTP Length" to 10 and "Email OTP Expiration"
+  to 600-3600 seconds (it must not be the 86400 maximum).
+- Keep `SUPABASE_PUBLISHABLE_KEY` on the server, as Mike already does. With
+  the project URL and that key, anyone can call Auth's own sign-up directly
+  and attach a password of their choice to an address they do not own before
+  its owner confirms it.
+
+**Never set `GOTRUE_MAILER_AUTOCONFIRM=true` (hosted: "Confirm email" off)
+on an instance other people can reach.** Without confirmation, anyone who
+signs up with an address that has no account yet immediately receives every
+share and organization invitation already addressed to it.
+
+### Authentication mail budget
+
+Supabase Auth counts every message it sends (sign-up confirmation, password
+recovery, email change) against **one** hourly limit for the whole instance,
+not per user or per client. Once it is spent, nobody receives any of these
+messages until the hour ends. Sign-up and password reset need no account;
+Mike limits them like this:
+
+| Limit | Default | Variable |
+|---|---|---|
+| Sign-up and reset requests per client address | 10 per hour | `RATE_LIMIT_AUTH_EMAIL_MAX` |
+| Sign-up and reset mail to one mailbox, whatever the client | 5 per hour | `RATE_LIMIT_AUTH_MAIL_RECIPIENT_MAX_PER_HOUR` |
+| Everything Auth sends, bundled Compose Auth | 100 per hour | `GOTRUE_RATE_LIMIT_EMAIL_SENT` (root `.env`) |
+
+On the bundled stack these cover all anonymous Auth mail, because the gateway
+does not serve Auth's own mail endpoints publicly (see above).
+
+The mailbox key ignores case and a `+tag`, and is stored as a digest. A
+password reset that the mailbox limit refuses still answers `204` with an
+empty body, like every other reset request, so the screen never tells anyone
+whether an account exists. Whether a request is refused depends only on how
+often the address was asked for, not on whether it has an account; a client
+that inspects the response headers can tell a refused request from a
+processed one, which also sets the reset flow's cookie. (The per-client limit
+answers `429`, which says nothing about any address.) A sign-up it refuses
+answers `429`. Sign-ups refused for any other reason (sign-up closed, an
+invalid or disposable address, or refused by Auth) mailed nobody and are not
+counted.
+
+`GOTRUE_RATE_LIMIT_EMAIL_SENT` defaults to 100 an hour, where Auth's own
+default is 30. That leaves room for ordinary traffic, such as a team signing
+up together, and spending it through Mike takes more than three times as many
+client addresses as 30 would. In exchange, misuse can make Auth send up to
+100 messages an hour through your SMTP account (an address change counts
+once but mails both the old and the new address).
+Raise it if legitimate mail is refused (Auth then answers
+`over_email_send_rate_limit`); lower it if your SMTP plan allows less. Give
+it a plain number: Auth reads `N/duration` as a different kind of limit. No
+part of it is reserved for any kind of mail: sign-up, reset and signed-in
+email-change messages all draw on it.
+
+Not covered yet:
+
+- Anonymous sign-up and reset requests through the backend, spread over
+  several client addresses and different mailboxes, can still use up the
+  whole budget, after which nobody receives sign-up, recovery or
+  email-change mail until the hour ends. Only the per-client and per-mailbox
+  limits above bound this. Keeping anonymous requests to a part of the
+  budget is deliberately left for a later change.
+- Anyone can use up one address's 5 messages for the hour, after which that
+  address gets no sign-up or reset mail until the hour ends. Its owner can
+  still sign in with a password, Google or SSO. Without this limit the same
+  person could already keep voiding that address's reset links by asking for
+  new ones.
+- Signed-in users changing their address are limited only by Auth, which
+  sends one such message per account per minute at most.
+- Each backend process keeps its own per-client and per-mailbox counts, so
+  with several processes (or on serverless hosting such as Vercel or
+  Cloudflare, every instance) the limits apply per process.
+
+On an existing Compose deployment, recreate `auth`, `gateway` and `backend`
+(the command above) to pick these up.
+
+**Hosted Supabase.** The repository cannot set the project's limit. Under
+**Authentication > Rate Limits**, "Rate limit for sending emails" is the same
+single budget; size it to your traffic (Supabase's built-in mail service
+allows only a few messages an hour, so set up your own SMTP for production).
+Mike's per-client and per-mailbox limits apply to its own sign-up and reset
+routes there too. The project's own `/auth/v1/recover`, `/auth/v1/otp` and
+`/auth/v1/resend` endpoints are outside them, covered only by the project's
+per-IP limits; with the project URL and the publishable key anyone can call
+them, which is another reason to keep that key on the server.
+
 ## Google authentication
 
 Create a **Web application** OAuth client in Google Auth Platform. Its
@@ -727,6 +1207,30 @@ pane redeems it through the same-origin add-in proxy, and the backend writes its
 HttpOnly cookie. No Supabase access or refresh token enters add-in JavaScript or
 OfficeRuntime storage. The add-in also does not retain Google's provider access
 token or request Google Drive or Gmail access.
+
+## Disposable email addresses
+
+Email and password sign-up refuses addresses at disposable (throwaway) email
+services. `POST /auth/signup` answers an address on the list with
+`400 disposable_email`, and the sign-up page asks for an address the person
+will keep. A subdomain of a listed domain counts as listed. There is no
+setting to turn this off.
+
+The list is the community
+[disposable-email-domains](https://github.com/disposable-email-domains/disposable-email-domains)
+blocklist (CC0 1.0), pinned to one commit in
+`backend/src/lib/disposableEmailDomains.ts`. Refresh it with
+`node scripts/update-disposable-email-domains.mjs <commit-sha>` and review the
+diff: a domain added upstream is one people can no longer sign up with. What
+it does not cover:
+
+- Accounts Supabase Auth creates on a first Google or SSO sign-in; those
+  addresses come from Google or your identity provider.
+- Sign-up sent straight to Supabase Auth (GoTrue) with the project's keys,
+  rather than through Mike.
+- Existing accounts, and a later change of address.
+- New throwaway services not yet listed, and aliases of real mailboxes
+  (`name+tag@gmail.com`).
 
 ## Enterprise SSO (SAML)
 
@@ -875,7 +1379,7 @@ default tag is the version in `/VERSION` of the checkout you run compose from,
 so images and the database migrations they apply always belong together:
 
 ```bash
-MIKE_IMAGE_TAG=2.1.0
+MIKE_IMAGE_TAG=2.2.0
 docker compose pull
 docker compose up --no-build -d
 ```
@@ -889,8 +1393,8 @@ and a published version is never rebuilt (a fix is a new patch version).
 `docker compose up --build` still builds from the checkout for development and
 for anyone who patches the code; those images report as `mike@<version>`
 from the checked-out `VERSION`, with no commit unless you pass `GIT_SHA`. A local build reuses whatever
-`node:22-slim` Docker has cached, and an old cached base can be older than
-the Node 22.19 the images need; run `docker compose build --pull` before `up` to
+Node image Docker has cached, and an old cached base can be older than
+the Node 22.24 the images need; run `docker compose build --pull` before `up` to
 refresh it. The backend image
 refuses a too-old base at `npm ci` (`EBADENGINE` / `notsup`) rather than
 building an image that crashes at boot. The Word add-in image is not published:
@@ -936,6 +1440,12 @@ backend, the backend reports the bind failure and exits instead of starting
 without a listener.
 
 ### Running the backend image
+
+The image runs as the unprivileged user `mike-backend` (uid 10002), not root;
+see "The parser's own user" for what the container runtime must allow.
+Anything the backend writes to must be writable by uid 10002: a
+`STORAGE_FS_ROOT` or `RAW_LLM_STREAM_LOG_DIR` bind mount or volume that an
+older, root-run image wrote needs `chown -R 10002:10002` once.
 
 The backend image sets `NODE_ENV=production`, so it refuses to start unless
 `FRONTEND_URL` and `API_PUBLIC_URL` are set to `https` URLs (and
@@ -1005,8 +1515,10 @@ database queue even when `REDIS_URL` is set.
 
 By default, workers run in a worker thread inside the backend process, so no
 extra process management is needed. To run them on separate hardware, start
-`node dist/worker.js` (any number of instances — work is partitioned safely)
-and set `WORKERS_MODE=none` on the API process. The compose file contains a
+`bash scripts/run-role.sh worker node dist/worker.js` (any number of
+instances — work is partitioned safely) and set `WORKERS_MODE=none` on the
+API process. Each then holds only its own secrets
+([Secrets by role](#secrets-by-role)). The compose file contains a
 commented `worker` service demonstrating this.
 
 ### Document lifecycle migration
@@ -1033,7 +1545,10 @@ The frontend build type-checks `frontend/tsconfig.build.json`, which excludes te
 files, so test fixtures and sibling applications never become build inputs. CI builds all three
 images on every pull request (`.github/workflows/docker-images.yml`), so a
 source change that reaches outside a build context fails before merge instead
-of on the next fresh install.
+of on the next fresh install. The same workflow scans each image for known
+vulnerabilities in its system packages, on every build and once a day: a high
+or critical finding that has a fix fails the job, and one without a fix is
+listed in the run's summary for the decision `.github/grype.yaml` describes.
 
 ## Deployment safety
 
@@ -1046,8 +1561,9 @@ of on the next fresh install.
   install it; elsewhere the backend looks on `PATH`, in the usual Linux
   locations, and in `/Applications/LibreOffice.app` on macOS. Set
   `SOFFICE_BINARY_PATH` to the `soffice` executable for any other location.
-  Without it, Word and presentation uploads are kept without a PDF rendition
-  and the worker logs `conversion_unavailable` once per upload.
+  Without it, legacy `.doc` and `.ppt` uploads are kept without a PDF
+  rendition and the worker logs `conversion_unavailable` once per upload;
+  `.docx` and `.pptx` files do not use it.
 - Confirm the backend can reach the object store with the configured `R2_*`
   credentials before accepting uploads. When it cannot, completing an upload
   answers 503 and the server log names the failing storage operation and the

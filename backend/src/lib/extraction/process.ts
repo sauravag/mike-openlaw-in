@@ -35,10 +35,13 @@ async function runOpWithDeferredOcr(
   op: ExtractionOp,
   bytes: ArrayBuffer,
   fileType: string,
+  maxExpandedBytes?: number,
 ): Promise<{ result: unknown; ocrTask?: OcrTask }> {
   const normalizedType = fileType.toLowerCase();
   if (
-    process.env.MIKE_EXTRACTION_CHILD === "1" &&
+    // Only inside the parser (launchParser sets it), so OCR runs in its own
+    // process as the parser user rather than inside this one.
+    process.env.MIKE_EXTRACTION_PARSER === "1" &&
     isPdfOcrEnabled() &&
     (op === "pdfForModel" ||
       ((op === "documentText" || op === "documentMarkdown") &&
@@ -73,16 +76,17 @@ async function runOpWithDeferredOcr(
       : { result };
   }
 
-  return { result: await EXTRACTION_OPS[op](bytes, fileType) };
+  return { result: await EXTRACTION_OPS[op](bytes, fileType, maxExpandedBytes) };
 }
 
-process.on("message", (request: { op: ExtractionOp; bytes: ArrayBuffer; fileType: string }) => {
+process.on("message", (request: { op: ExtractionOp; bytes: ArrayBuffer; fileType: string; maxExpandedBytes?: number }) => {
   void (async () => {
     try {
       const { result, ocrTask } = await runOpWithDeferredOcr(
         request.op,
         request.bytes,
         request.fileType,
+        request.maxExpandedBytes,
       );
       const text = typeof result === "string" ? result : (result as { text: string }).text;
       // Bound IPC output before it can allocate a large string in the parent.
