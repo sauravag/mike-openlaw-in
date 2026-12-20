@@ -10263,12 +10263,23 @@ $$;
 create or replace function public.publish_document_text(p_version_id uuid,p_revision uuid,p_text text,p_sha256 text,p_textless_pages integer)
 returns boolean language plpgsql security invoker set search_path=public,pg_temp as $$
 begin
-  update public.document_versions set textless_page_count=coalesce(p_textless_pages,textless_page_count)
-    where id=p_version_id and text_revision=p_revision and deleted_at is null;
+  update public.document_versions
+     set textless_page_count = coalesce(p_textless_pages, textless_page_count)
+   where id = p_version_id
+     and text_revision = p_revision
+     and deleted_at is null;
   if not found then return false; end if;
-  update public.document_version_texts set status='ready',text_content=p_text,
-    source_sha256=p_sha256,textless_page_count=p_textless_pages,error_code=null,updated_at=now()
-    where version_id=p_version_id and source_revision=p_revision and extractor_version=1;
+
+  update public.document_version_texts
+     set status = 'ready',
+         text_content = p_text,
+         source_sha256 = p_sha256,
+         textless_page_count = p_textless_pages,
+         error_code = null,
+         updated_at = now()
+   where version_id = p_version_id
+     and source_revision = p_revision
+     and extractor_version = 1;
   return found;
 end;
 $$;
