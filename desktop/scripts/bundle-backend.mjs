@@ -9,6 +9,7 @@
 //   main.js                     the API and its worker threads, one copy
 //   index.js, workerThread.js   entry points the supervisor and the API start
 //   process.js                  the isolated extraction child
+//   ocrProcess.js               OCR of a PDF's textless pages, its own child
 //   skill-catalog/              the offline skills, unchanged
 // Bundled code runs from dist/, so __dirname is dist/ everywhere; the backend
 // resolves those child entry points with path.join(__dirname, name).
@@ -38,10 +39,13 @@ const AI_SDK = ["ai", "@ai-sdk/*", "@openrouter/ai-sdk-provider"];
 //                               thread from a file beside its own module.
 //                               Only the package root: pi-durable's imports
 //                               of its pure subpaths are bundled.
+//   @llamaindex/liteparse       OCR (OCRia-nano) loads its platform's native
+//                               binary (@llamaindex/liteparse-<platform>)
+//                               from beside its own module.
 // Their dependencies (@napi-rs/canvas, quickjs-wasi) stay with them.
 // msgpackr's optional native encoder (msgpackr-extract) goes: only BullMQ
 // uses msgpackr, and the desktop queues on Postgres (no REDIS_URL).
-const RUNTIME_PACKAGES = ["pdfjs-dist", "@earendil-works/pi-codemode"];
+const RUNTIME_PACKAGES = ["pdfjs-dist", "@earendil-works/pi-codemode", "@llamaindex/liteparse"];
 
 // Only reached when the backend runs from TypeScript source (tsx).
 const SOURCE_RUN_ONLY = ["tsx/cjs"];
@@ -79,7 +83,7 @@ async function bundle(entry, outfile) {
     // Electron's Node, which runs the backend.
     target: "node22",
     outfile,
-    external: [...AI_SDK, "pdfjs-dist", "pdfjs-dist/*", ...SOURCE_RUN_ONLY],
+    external: [...AI_SDK, "pdfjs-dist", "pdfjs-dist/*", "@llamaindex/liteparse", ...SOURCE_RUN_ONLY],
     plugins: [piCodemodeRoot],
     define: { "import.meta.url": MODULE_URL },
     banner: { js: `const ${MODULE_URL} = require("node:url").pathToFileURL(__filename).href;` },
@@ -111,6 +115,7 @@ const metafiles = [
     },
   }, path.join(out, "main.js")),
   await bundle({ entryPoints: [path.join(dist, "lib/extraction/process.js")] }, path.join(out, "process.js")),
+  await bundle({ entryPoints: [path.join(dist, "lib/extraction/ocrProcess.js")] }, path.join(out, "ocrProcess.js")),
 ];
 for (const name of Object.keys(entries)) {
   await fs.writeFile(path.join(out, `${name}.js`), `"use strict";\nrequire("./main.js").run(${JSON.stringify(name)});\n`);
@@ -118,7 +123,7 @@ for (const name of Object.keys(entries)) {
 
 const inputs = [...new Set(metafiles.flatMap((metafile) => Object.keys(metafile.inputs)))];
 assertNoAiSdk(inputs);
-for (const file of ["main.js", "process.js"]) {
+for (const file of ["main.js", "process.js", "ocrProcess.js"]) {
   const source = await fs.readFile(path.join(out, file), "utf8");
   assertModuleUrlUse(file, source, MODULE_URL, MODULE_URL_ALLOWED, (line) => line.startsWith(`const ${MODULE_URL} =`));
 }
